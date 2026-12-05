@@ -109,6 +109,7 @@ const levels: [number, string][] = [
   [4, "Cuenta"],
   [6, "Subcuenta"],
   [8, "Auxiliar"],
+  [10, "Subcuenta del auxiliar"],
 ];
 const trialColumns: ReportColumn<TrialRow>[] = [
   { header: "Código", value: row => row.code },

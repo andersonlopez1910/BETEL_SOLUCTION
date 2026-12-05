@@ -13,6 +13,7 @@ import { date, defaultPeriod, money, ReportStatus, useReport, useSession } from 
 import { periodPresets, presetRange, type Preset } from "./billing-report-quotes";
 import { Modal, VoidDocumentDialog } from "./collection-dialogs";
 import { entryHref } from "./ledger-reports";
+import { VoucherTypes } from "./voucher-types";
 
 type ProcessItem = { label: string; href?: string; pending?: string };
 const groups: { title: string; items: ProcessItem[] }[] = [
@@ -92,6 +93,10 @@ const groups: { title: string; items: ProcessItem[] }[] = [
   },
 ];
 
+export function VoucherCategories() {
+  return <VoucherTypes />;
+}
+
 export function ProcessGroups() {
   return (
     <div className="process-groups">
@@ -119,8 +124,8 @@ export function ProcessGroups() {
 }
 
 const back = (
-  <Link href="/contabilidad?tab=procesos" className="report-link">
-    ‹ Volver a Más procesos
+  <Link href="/contabilidad?tab=parametros" className="report-link">
+    ‹ Volver a Parámetros
   </Link>
 );
 

@@ -53,6 +53,7 @@ import { createHash } from "node:crypto";
 import cors from "@fastify/cors";
 import jwt from "@fastify/jwt";
 import Fastify from "fastify";
+import { z } from "zod";
 import { Prisma, prisma, withOrganizationScope } from "@betel/db";
 import {
   calendarEventSchema,
@@ -79,6 +80,7 @@ import { registerPayableRoutes } from "./payables.js";
 import { registerPurchaseImportRoutes } from "./purchase-imports.js";
 import { registerProductRoutes } from "./products.js";
 import { registerInventoryRoutes } from "./inventory.js";
+import { lockInventoryPolicy, readInventoryPolicy, registerInventoryPolicyRoutes } from "./inventory-policy.js";
 import { registerCostingRoutes } from "./costing.js";
 import { kardexShortages, registerKardexRoutes, syncKardex } from "./kardex.js";
 import { registerBankRoutes } from "./banks.js";
@@ -592,6 +594,27 @@ app.get<{ Querystring: { search?: string } }>(
   }
 );
 
+const invoiceVoucherSchema = z.object({
+  id: z.string().uuid(),
+  code: z.string(),
+  name: z.string(),
+  category: z.string(),
+  active: z.boolean(),
+  integrations: z.array(z.string()).default([]),
+});
+const invoiceVoucherListSchema = z.array(invoiceVoucherSchema);
+const invoiceVoucherSequencesSchema = z.record(z.string(), z.string().regex(/^\d+$/));
+
+app.get("/v1/invoice-catalog/voucher-types", { preHandler: allowPermission("invoices.create") }, async request => {
+  const rows = await withOrganizationScope(request.actor!.organizationId, tx =>
+    tx.$queryRaw<{ voucherTypes: unknown; voucherSequences: unknown }[]>`SELECT "voucherTypes", "voucherSequences" FROM "Organization" WHERE id = ${request.actor!.organizationId}`
+  );
+  const sequences = invoiceVoucherSequencesSchema.parse(rows[0]?.voucherSequences ?? {});
+  return { data: invoiceVoucherListSchema.parse(rows[0]?.voucherTypes ?? [])
+    .filter(item => item.category === "Ventas" && item.active)
+    .map(({ id, code, name, integrations }) => ({ id, code, name, nextSequence: (BigInt(sequences[id] ?? "0") + 1n).toString(), documentType: integrations.includes("POS") && !integrations.includes("SALES_INVOICE") && !integrations.includes("ELECTRONIC_INVOICE") ? "POS" : "FE" })) };
+});
+
 app.post(
   "/v1/invoices",
   { preHandler: allowPermission("invoices.create") },
@@ -600,6 +623,38 @@ app.post(
     if (!parsed.success) return reply.code(422).send({ error: "Factura inválida", details: parsed.error.flatten() });
     const actor = request.actor!;
     const invoice = await withOrganizationScope(actor.organizationId, async tx => {
+      const requestId = parsed.data.creationRequestId;
+      const requestHash = requestId ? createHash("sha256").update(JSON.stringify(parsed.data)).digest("hex") : undefined;
+      if (requestId) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`invoice-request:${actor.organizationId}:${requestId}`}))`;
+        const previous = await tx.$queryRaw<{ id: string; creationRequestHash: string | null }[]>`
+          SELECT id, "creationRequestHash" FROM "Invoice"
+          WHERE "organizationId" = ${actor.organizationId} AND "creationRequestId" = ${requestId}
+        `;
+        if (previous.length) {
+          if (previous[0]!.creationRequestHash !== requestHash)
+            throw Object.assign(new Error("La solicitud ya fue utilizada con otros datos. Inicia una nueva factura."), { statusCode: 409 });
+          return tx.invoice.findFirstOrThrow({ where: { id: previous[0]!.id, organizationId: actor.organizationId }, include: { lines: true } });
+        }
+      }
+      let voucherSnapshot: { id: string; code: string; name: string; number: string } | undefined;
+      let documentType = parsed.data.documentType;
+      if (parsed.data.voucherTypeId) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`voucher-types:${actor.organizationId}`}))`;
+        const [organization] = await tx.$queryRaw<{ voucherTypes: unknown; voucherSequences: unknown }[]>`
+          SELECT "voucherTypes", "voucherSequences" FROM "Organization" WHERE id = ${actor.organizationId}
+        `;
+        const types = invoiceVoucherListSchema.parse(organization?.voucherTypes ?? []);
+        const voucher = types.find(item => item.id === parsed.data.voucherTypeId);
+        if (!voucher || !voucher.active || voucher.category !== "Ventas")
+          throw Object.assign(new Error("Selecciona un tipo de comprobante de ventas activo."), { statusCode: 422 });
+        documentType = voucher.integrations.includes("POS") && !voucher.integrations.includes("SALES_INVOICE") && !voucher.integrations.includes("ELECTRONIC_INVOICE") ? "POS" : "FE";
+        const sequences = invoiceVoucherSequencesSchema.parse(organization?.voucherSequences ?? {});
+        const number = (BigInt(sequences[voucher.id] ?? "0") + 1n).toString();
+        voucherSnapshot = { id: voucher.id, code: voucher.code, name: voucher.name, number };
+        sequences[voucher.id] = number;
+        await tx.$executeRaw`UPDATE "Organization" SET "voucherSequences" = ${JSON.stringify(sequences)}::jsonb WHERE id = ${actor.organizationId}`;
+      }
       // El cliente debe existir en ESTA organización (RLS) y estar marcado como cliente.
       const customer = await tx.party.findFirst({
         where: { id: parsed.data.customerId, isCustomer: true },
@@ -617,7 +672,6 @@ app.post(
         : [];
       const productById = new Map(products.map(product => [product.id, product]));
       // Canal de facturación configurado en el producto: FE, POS, AMBOS o NO_FACTURABLE.
-      const documentType = parsed.data.documentType;
       for (const product of products) {
         if (product.billingChannel === "NO_FACTURABLE")
           throw Object.assign(new Error(`${product.name} está configurado como no facturable.`), { statusCode: 422 });
@@ -725,7 +779,7 @@ app.post(
         data: {
           organizationId: actor.organizationId,
           customerId: customer.id,
-          documentType: parsed.data.documentType,
+          documentType,
           orderReference: parsed.data.orderReference,
           issueDate: parsed.data.issueDate,
           dueDate: parsed.data.dueDate,
@@ -760,6 +814,12 @@ app.post(
         },
         include: { lines: true },
       });
+      if (voucherSnapshot) {
+        await tx.$executeRaw`UPDATE "Invoice" SET "voucherSnapshot" = ${JSON.stringify(voucherSnapshot)}::jsonb WHERE id = ${created.id} AND "organizationId" = ${actor.organizationId}`;
+      }
+      if (requestId) {
+        await tx.$executeRaw`UPDATE "Invoice" SET "creationRequestId" = ${requestId}, "creationRequestHash" = ${requestHash!} WHERE id = ${created.id} AND "organizationId" = ${actor.organizationId}`;
+      }
       await tx.auditLog.create({
         data: {
           organizationId: actor.organizationId,
@@ -767,11 +827,11 @@ app.post(
           entity: "Invoice",
           entityId: created.id,
           action: "CREATE_DRAFT",
-          after: { total: created.total.toString(), lines: created.lines.length },
+          after: { total: created.total.toString(), lines: created.lines.length, ...(voucherSnapshot ? { voucher: voucherSnapshot } : {}) },
           ipHash: auditIp(request.ip),
         },
       });
-      return created;
+      return { ...created, voucherSnapshot };
     });
     return reply.code(201).send({
       data: invoice,
@@ -811,6 +871,7 @@ app.post<{ Params: { id: string } }>(
     );
     let prefix = isPos ? "POS-" : "FE-";
     const result = await withOrganizationScope(actor.organizationId, async tx => {
+      await lockInventoryPolicy(tx, actor.organizationId);
       const invoice = await tx.invoice.findFirst({
         where: { id: request.params.id, status: "DRAFT" },
         include: {
@@ -830,6 +891,28 @@ app.post<{ Params: { id: string } }>(
         },
       });
       if (!invoice) return null; // No existe o ya fue emitida → 404 más abajo.
+      const managed = await tx.product.findMany({
+        where: { organizationId: actor.organizationId, inheritInventoryPolicy: true, id: { in: invoice.lines.flatMap(line => line.productId ?? []) } },
+        select: { id: true, inventoryConfig: { select: { controlled: true } } },
+      });
+      const byId = new Map(managed.map(product => [product.id, Boolean(product.inventoryConfig?.controlled)]));
+      const policy = [...byId.values()].some(Boolean) ? await readInventoryPolicy(tx, actor.organizationId) : undefined;
+      if ([...byId.values()].some(Boolean) && (!policy || policy.fechaEfectiva > invoice.issueDate.toISOString().slice(0, 10)))
+        throw Object.assign(new Error("La fecha de la factura requiere una política general de inventarios vigente."), { statusCode: 422 });
+      for (const line of invoice.lines) {
+        if (!line.productId || !byId.has(line.productId)) continue;
+        const controlled = byId.get(line.productId);
+        await tx.invoiceLine.update({ where: { id: line.id }, data: {
+          costTotal: null,
+          unitAccountingCost: null,
+          inventoryPosting: controlled && policy ? {
+            system: policy.sistema,
+            method: policy.metodo,
+            effectiveDate: policy.fechaEfectiva,
+            ...(policy.sistema === "PERMANENTE" && { inventoryAccountId: policy.cuentas.inventario, costOfSalesAccountId: policy.cuentas.costoVentas }),
+          } : { controlled: false },
+        } });
+      }
       const accounts = await ensureDefaultAccounts(tx, actor.organizationId);
       // Mismos valores del motor tributario: ingreso = total − IVA − INC; cada impuesto a su cuenta.
       const revenue = invoice.total.minus(invoice.taxTotal).minus(invoice.incTotal).toNumber();
@@ -880,9 +963,18 @@ app.post<{ Params: { id: string } }>(
         if ("error" in next) throw Object.assign(new Error(next.error), { statusCode: 422 });
         nextNumber = String(next.number);
       } else {
-        nextNumber = String(
-          (await tx.invoice.count({ where: { organizationId: actor.organizationId, prefix } })) + 1
-        ).padStart(8, "0");
+        const snapshot = z.object({
+          code: z.string().regex(/^[A-Z0-9]{1,12}$/),
+          number: z.string().regex(/^[1-9]\d*$/),
+        }).safeParse(invoice.voucherSnapshot);
+        if (snapshot.success) {
+          prefix = `${snapshot.data.code}-`;
+          nextNumber = snapshot.data.number;
+        } else {
+          nextNumber = String(
+            (await tx.invoice.count({ where: { organizationId: actor.organizationId, prefix } })) + 1
+          ).padStart(8, "0");
+        }
       }
       const issued = await tx.invoice.update({
         where: { id: invoice.id },
@@ -898,7 +990,7 @@ app.post<{ Params: { id: string } }>(
             dianStatus: providerResult.status,
           }),
           pdfGeneratedAt: new Date(),
-          pdfVersion: 4,
+          pdfVersion: 6,
         },
       });
       // Costeo automático: la venta sale al costo del kárdex y contabiliza su costo de ventas (CMV-<documento>-1).
@@ -941,10 +1033,10 @@ app.post<{ Params: { id: string } }>(
           ipHash: auditIp(request.ip),
         },
       });
-      return issued;
+      return { issued, inventoryWarnings: kardex ? kardexShortages(kardex, invoice.id, true) : [] };
     });
     if (!result) return reply.code(404).send({ error: "Factura en borrador no encontrada." });
-    return { data: result, dian: providerResult };
+    return { data: result.issued, dian: providerResult, inventoryWarnings: result.inventoryWarnings };
   }
 );
 
@@ -964,12 +1056,14 @@ app.get<{ Params: { id: string } }>("/v1/invoices/:id/pdf", { preHandler: requir
         lines: true,
       },
     });
-    if (!found || found.status === "DRAFT" || (found.pdfRepresentation && found.pdfVersion >= 4)) return found;
-    // Migración segura de facturas emitidas antes de la representación almacenada: se genera una sola vez.
+    if (!found || found.status === "DRAFT" || (found.pdfRepresentation && found.pdfVersion >= 6)) return found;
+    // Conservar la representación histórica y generar la vista actualizada al consultarla.
     const pdfRepresentation = generateInvoicePdf(found.organization, found.customer, found);
+    if (found.pdfRepresentation) return { ...found, pdfRepresentation };
+    // Las facturas antiguas sin representación almacenada reciben una copia inicial.
     return tx.invoice.update({
       where: { id: found.id },
-      data: { pdfRepresentation, pdfGeneratedAt: new Date(), pdfVersion: 4 },
+      data: { pdfRepresentation, pdfGeneratedAt: new Date(), pdfVersion: 6 },
       include: {
         organization: {
           select: { legalName: true, nit: true, verificationDigit: true, address: true, email: true, logoData: true },
@@ -1230,6 +1324,7 @@ registerPayableRoutes(app, { auditIp });
 registerPurchaseImportRoutes(app, { auditIp });
 registerProductRoutes(app, { auditIp });
 registerInventoryRoutes(app, { auditIp });
+registerInventoryPolicyRoutes(app, { auditIp });
 registerCostingRoutes(app, { auditIp });
 registerKardexRoutes(app, { auditIp });
 registerBankRoutes(app, { auditIp });

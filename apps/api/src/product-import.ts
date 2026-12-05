@@ -143,7 +143,11 @@ export type ImportedRow = {
 
 export function analyzeImport(
   rows: Record<string, unknown>[],
-  context: { existingCodes: Set<string>; existingBarcodes: Set<string> }
+  context: {
+    existingCodes: Set<string>;
+    existingBarcodes: Set<string>;
+    inventoryPolicy?: { configured: boolean; openingAllowed: boolean };
+  }
 ): ImportedRow[] {
   const codesInFile = new Map<string, number>();
   const barcodesInFile = new Map<string, number>();
@@ -187,6 +191,8 @@ export function analyzeImport(
     const inventoryText = get("inventariable");
     const inventory = yesNo(inventoryText);
     if (inventory === null) errors.push("Inventariable debe ser SI o NO.");
+    if (inventory && context.inventoryPolicy?.configured === false)
+      errors.push("Configura la política general antes de importar productos inventariables.");
     if (kind === "SERVICE" && inventory) errors.push("Servicio marcado como inventariable.");
     if (inventory && !unitText) errors.push("Un producto inventariable requiere unidad de medida.");
     const quantityText = get("cantidad inicial");
@@ -194,10 +200,13 @@ export function analyzeImport(
     if (quantityText && (!Number.isFinite(initialQuantity) || initialQuantity < 0))
       errors.push("Cantidad inicial inválida.");
     if (initialQuantity > 0 && !inventory) errors.push("La cantidad inicial requiere Inventariable = SI.");
+    if (initialQuantity > 0 && context.inventoryPolicy?.openingAllowed === false)
+      errors.push("La política vigente o tus permisos no permiten registrar el saldo inicial.");
 
     // ─── Costo ───
     const costText = get("costo unitario", "costo");
     const costAmount = costText ? parseAmount(costText) : 0;
+    if (initialQuantity > 0 && !(costAmount > 0)) errors.push("Indica el costo unitario para el saldo inicial.");
     if (costText && (!Number.isFinite(costAmount) || costAmount < 0)) errors.push("Costo unitario inválido.");
     const costIncludesVat = yesNo(get("iva incluido costo"));
     if (costIncludesVat === null) errors.push("IVA incluido costo debe ser SI o NO.");
@@ -348,7 +357,6 @@ export function analyzeImport(
             initialQuantity: initialQuantity > 0 ? initialQuantity : undefined,
             inventoryConfig: {
               controlled: !!inventory,
-              valuationMethod: inventory ? "WEIGHTED_AVERAGE" : undefined,
               initialCost: costAmount > 0 ? cost.accountingCost : undefined,
             },
           },

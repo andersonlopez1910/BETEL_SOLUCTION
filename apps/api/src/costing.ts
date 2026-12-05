@@ -171,7 +171,7 @@ async function loadMovements(tx: Tx, until: Date): Promise<Movement[]> {
     tx.purchaseLine.findMany({
       where: {
         productId: { not: null },
-        product: { kind: "PRODUCT" },
+        product: { kind: "PRODUCT", inheritInventoryPolicy: false },
         purchaseDocument: { status: "ACTIVE", type: "PURCHASE", issueDate: { lte: until } },
       },
       select: {
@@ -183,13 +183,13 @@ async function loadMovements(tx: Tx, until: Date): Promise<Movement[]> {
       },
     }),
     tx.inventoryLine.findMany({
-      where: { document: { status: "ACTIVE", date: { lte: until } } },
+      where: { product: { inheritInventoryPolicy: false }, document: { status: "ACTIVE", date: { lte: until } } },
       select: { productId: true, direction: true, quantity: true, total: true, document: { select: { date: true } } },
     }),
     tx.invoiceLine.findMany({
       where: {
         productId: { not: null },
-        product: { kind: "PRODUCT" },
+        product: { kind: "PRODUCT", inheritInventoryPolicy: false },
         invoice: { status: { in: [...BILLED_STATUSES] }, issueDate: { lte: until } },
       },
       select: { productId: true, quantity: true, invoice: { select: { issueDate: true } } },

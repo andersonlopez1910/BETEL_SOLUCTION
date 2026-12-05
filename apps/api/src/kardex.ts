@@ -27,6 +27,8 @@ import { allowPermission } from "./auth.js";
 import { assertBalanced, ensureDefaultAccounts } from "./accounting.js";
 import { computeKardex, type KardexEntry, type KardexMethod, type KardexMovement } from "./kardex-engine.js";
 import { BILLED_STATUSES, todayIn } from "./reports.js";
+import { inventoryValuationMethods, readInventoryPolicy } from "./inventory-policy.js";
+import type { InventoryPolicy } from "@betel/contracts/inventory-policy";
 
 type Tx = Prisma.TransactionClient;
 export type CostingMode = "MONTHLY" | "AUTOMATIC";
@@ -47,7 +49,7 @@ const methodOf = (value: string | null | undefined): KardexMethod => (value === 
 export const methodLabels: Record<KardexMethod, string> = {
   WEIGHTED_AVERAGE: "Promedio ponderado",
   FIFO: "PEPS",
-  SPECIFIC_IDENTIFICATION: "Promedio ponderado",
+  SPECIFIC_IDENTIFICATION: "Identificación específica",
 };
 const saleDocument = (invoice: { prefix: string | null; number: string | null }) =>
   `${invoice.prefix ?? ""}${invoice.number ?? "sin número"}`;
@@ -77,6 +79,7 @@ export async function loadKardexMovements(tx: Tx, productIds: string[]) {
         quantity: true,
         unitPrice: true,
         discountRate: true,
+        inventoryPosting: true,
         purchaseDocument: { select: { id: true, number: true, issueDate: true, createdAt: true } },
       },
     }),
@@ -108,6 +111,10 @@ export async function loadKardexMovements(tx: Tx, productIds: string[]) {
     byProduct.set(productId, [...(byProduct.get(productId) ?? []), movement]);
   for (const line of purchases) {
     const document = line.purchaseDocument;
+    const posting = line.inventoryPosting;
+    const cost = posting && typeof posting === "object" && !Array.isArray(posting) && typeof posting.cost === "number"
+      ? posting.cost / line.quantity.toNumber()
+      : line.unitPrice.times(new Prisma.Decimal(1).minus(line.discountRate.dividedBy(100))).toNumber();
     push(line.productId!, {
       date: dateOnly(document.issueDate),
       order: orderOf("PURCHASE", document.createdAt),
@@ -117,7 +124,7 @@ export async function loadKardexMovements(tx: Tx, productIds: string[]) {
       sourceId: document.id,
       sourceLineId: line.id,
       quantity: line.quantity.toNumber(),
-      unitCost: line.unitPrice.times(new Prisma.Decimal(1).minus(line.discountRate.dividedBy(100))).toNumber(),
+      unitCost: cost,
     });
   }
   for (const line of inventory) {
@@ -164,11 +171,11 @@ export async function costingSettings(tx: Tx, organizationId: string) {
 }
 
 /** Costo de ventas ya contabilizado por venta (neto de las entradas CMV de cada documento). */
-async function postedCosts(tx: Tx, accountId: string, invoiceIds?: string[]) {
+async function postedCosts(tx: Tx, accountId: string, invoiceIds?: string[], sourceType = "InvoiceCost") {
   const lines = await tx.journalLine.findMany({
     where: {
       accountId,
-      journalEntry: { sourceType: "InvoiceCost", ...(invoiceIds ? { sourceId: { in: invoiceIds } } : {}) },
+      journalEntry: { sourceType, ...(invoiceIds ? { sourceId: { in: invoiceIds } } : {}) },
     },
     select: { debit: true, credit: true, journalEntry: { select: { sourceId: true } } },
   });
@@ -185,10 +192,13 @@ async function postCostAdjustments(
   tx: Tx,
   organizationId: string,
   adjustments: { invoiceId: string; amount: number }[],
-  reason?: string
+  reason?: string,
+  policyAccounts?: { cost: string; stock: string }
 ) {
   if (!adjustments.length) return 0;
-  const accounts = await ensureDefaultAccounts(tx, organizationId);
+  const accounts = policyAccounts ? null : await ensureDefaultAccounts(tx, organizationId);
+  const sourceType = policyAccounts ? "PolicyInvoiceCost" : "InvoiceCost";
+  const prefix = policyAccounts ? "CMVP" : "CMV";
   const invoices = await tx.invoice.findMany({
     where: { id: { in: adjustments.map(item => item.invoiceId) } },
     select: { id: true, prefix: true, number: true, issueDate: true },
@@ -196,7 +206,7 @@ async function postCostAdjustments(
   const byId = new Map(invoices.map(invoice => [invoice.id, invoice]));
   const counts = await tx.journalEntry.groupBy({
     by: ["sourceId"],
-    where: { sourceType: "InvoiceCost", sourceId: { in: [...byId.keys()] } },
+    where: { sourceType, sourceId: { in: [...byId.keys()] } },
     _count: { _all: true },
   });
   const countById = new Map(counts.map(row => [row.sourceId!, row._count._all]));
@@ -205,8 +215,8 @@ async function postCostAdjustments(
     if (!invoice) continue;
     const sequence = (countById.get(invoiceId) ?? 0) + 1;
     const value = Math.abs(amount);
-    const cost = accounts["613505"]!.id;
-    const stock = accounts["143505"]!.id;
+    const cost = policyAccounts?.cost ?? accounts!["613505"]!.id;
+    const stock = policyAccounts?.stock ?? accounts!["143505"]!.id;
     const lines =
       amount > 0
         ? [
@@ -222,14 +232,14 @@ async function postCostAdjustments(
     await tx.journalEntry.create({
       data: {
         organizationId,
-        reference: `CMV-${document}-${sequence}`,
+        reference: `${prefix}-${document}-${sequence}`,
         date: invoice.issueDate,
         description:
           reason ??
           (sequence === 1 ? `Costo de ventas de ${document}` : `Ajuste del costo de ventas de ${document} (kárdex)`),
         status: "POSTED",
         postedAt: new Date(),
-        sourceType: "InvoiceCost",
+        sourceType,
         sourceId: invoiceId,
         lines: { create: lines },
       },
@@ -243,7 +253,7 @@ export type KardexRun = {
   invoices: number;
   adjustment: number;
   entries: Map<string, KardexEntry[]>;
-  info: Map<string, { name: string; allowNegative: boolean }>;
+  info: Map<string, { name: string; allowNegative: boolean; warnNegative?: boolean }>;
 };
 
 /**
@@ -254,10 +264,17 @@ export async function recalculateKardex(
   tx: Tx,
   organizationId: string,
   automaticFrom: Date,
-  productIds?: string[]
+  productIds?: string[],
+  policy?: InventoryPolicy
 ): Promise<KardexRun> {
   const products = await tx.product.findMany({
-    where: { kind: "PRODUCT", ...(productIds ? { id: { in: productIds } } : {}) },
+    where: {
+      organizationId,
+      kind: "PRODUCT",
+      inheritInventoryPolicy: Boolean(policy),
+      ...(policy && { inventoryConfig: { is: { controlled: true } } }),
+      ...(productIds ? { id: { in: productIds } } : {}),
+    },
     select: {
       id: true,
       name: true,
@@ -268,7 +285,11 @@ export async function recalculateKardex(
   const info = new Map(
     products.map(product => [
       product.id,
-      { name: product.name, allowNegative: product.inventoryConfig?.allowNegativeStock ?? false },
+      {
+        name: product.name,
+        allowNegative: policy ? policy.stockNegativo !== "BLOQUEAR" : product.inventoryConfig?.allowNegativeStock ?? false,
+        warnNegative: policy?.stockNegativo === "ADVERTIR",
+      },
     ])
   );
   const entries = new Map<string, KardexEntry[]>();
@@ -281,13 +302,17 @@ export async function recalculateKardex(
   const touched = new Set<string>();
   const from = dateOnly(automaticFrom);
   for (const product of products) {
-    const rows = computeKardex(byProduct.get(product.id) ?? [], methodOf(product.inventoryConfig?.valuationMethod));
+    const rows = computeKardex(
+      byProduct.get(product.id) ?? [],
+      policy ? inventoryValuationMethods[policy.metodo] : methodOf(product.inventoryConfig?.valuationMethod),
+      !policy,
+    );
     entries.set(product.id, rows);
     const last = rows.at(-1);
     if (last && !product.averageCost.equals(last.averageCost))
       await tx.product.update({ where: { id: product.id }, data: { averageCost: last.averageCost } });
     for (const row of rows) {
-      if (row.kind !== "SALE") continue;
+      if (row.kind !== "SALE" || (policy && policy.sistema !== "PERMANENTE")) continue;
       if (currentCost.get(row.sourceLineId!) !== row.totalCost)
         await tx.invoiceLine.update({
           where: { id: row.sourceLineId! },
@@ -299,15 +324,18 @@ export async function recalculateKardex(
   if (!touched.size) return { products: products.length, invoices: 0, adjustment: 0, entries, info };
   // El costo de una venta suma todos sus renglones de producto (también los de productos que no se recalcularon).
   const lines = await tx.invoiceLine.findMany({
-    where: { invoiceId: { in: [...touched] }, costTotal: { not: null }, product: { kind: "PRODUCT" } },
+    where: { invoiceId: { in: [...touched] }, costTotal: { not: null }, product: { kind: "PRODUCT", inheritInventoryPolicy: Boolean(policy) } },
     select: { invoiceId: true, costTotal: true },
   });
   for (const line of lines)
     invoiceCosts.set(line.invoiceId, m2((invoiceCosts.get(line.invoiceId) ?? 0) + line.costTotal!.toNumber()));
-  const accounts = await ensureDefaultAccounts(tx, organizationId);
-  const posted = await postedCosts(tx, accounts["613505"]!.id, [...touched]);
+  const policyAccounts = policy ? { cost: policy.cuentas.costoVentas!, stock: policy.cuentas.inventario! } : undefined;
+  if (policyAccounts && await tx.account.count({ where: { organizationId, active: true, id: { in: [policyAccounts.cost, policyAccounts.stock] } } }) !== 2)
+    throw httpError(422, "Configura cuentas activas y distintas de inventario y costo de ventas.");
+  const costAccount = policyAccounts?.cost ?? (await ensureDefaultAccounts(tx, organizationId))["613505"]!.id;
+  const posted = await postedCosts(tx, costAccount, [...touched], policy ? "PolicyInvoiceCost" : "InvoiceCost");
   const adjustments = costAdjustments(invoiceCosts, posted);
-  const adjustment = await postCostAdjustments(tx, organizationId, adjustments);
+  const adjustment = await postCostAdjustments(tx, organizationId, adjustments, undefined, policyAccounts);
   return { products: products.length, invoices: adjustments.length, adjustment, entries, info };
 }
 
@@ -316,18 +344,34 @@ export async function syncKardex(tx: Tx, organizationId: string, productIds: (st
   const ids = [...new Set(productIds.filter((id): id is string => Boolean(id)))];
   if (!ids.length) return null;
   const settings = await costingSettings(tx, organizationId);
-  if (settings.mode !== "AUTOMATIC" || !settings.automaticFrom) return null;
-  return recalculateKardex(tx, organizationId, settings.automaticFrom, ids);
+  const legacy = settings.mode === "AUTOMATIC" && settings.automaticFrom
+    ? await recalculateKardex(tx, organizationId, settings.automaticFrom, ids)
+    : null;
+  const managed = await tx.product.count({ where: { organizationId, id: { in: ids }, inheritInventoryPolicy: true, inventoryConfig: { is: { controlled: true } } } });
+  if (!managed) return legacy;
+  const policy = await readInventoryPolicy(tx, organizationId);
+  if (!policy) throw httpError(422, "Configura la política general de inventarios.");
+  if (policy.metodo === "IDENTIFICACION_ESPECIFICA")
+    throw httpError(422, "El costeo por identificación específica requiere un flujo de seriales por movimiento.");
+  const current = await recalculateKardex(tx, organizationId, new Date(`${policy.fechaEfectiva}T00:00:00Z`), ids, policy);
+  if (!legacy) return current;
+  return {
+    products: legacy.products + current.products,
+    invoices: legacy.invoices + current.invoices,
+    adjustment: m2(legacy.adjustment + current.adjustment),
+    entries: new Map([...legacy.entries, ...current.entries]),
+    info: new Map([...legacy.info, ...current.info]),
+  };
 }
 
 /** Renglones de la venta que salen sin existencias en productos que no permiten inventario negativo. */
-export function kardexShortages(run: KardexRun, invoiceId: string) {
+export function kardexShortages(run: KardexRun, sourceId: string, warnings = false) {
   const result: { name: string; missing: number }[] = [];
   for (const [productId, rows] of run.entries) {
     const product = run.info.get(productId);
-    if (!product || product.allowNegative) continue;
+    if (!product || (warnings ? !product.warnNegative : product.allowNegative)) continue;
     const missing = rows
-      .filter(row => row.sourceId === invoiceId && row.shortage > 0)
+      .filter(row => row.sourceId === sourceId && row.shortage > 0)
       .reduce((sum, row) => sum + row.shortage, 0);
     if (missing > 0) result.push({ name: product.name, missing });
   }
@@ -512,16 +556,20 @@ export function registerKardexRoutes(app: FastifyInstance, options: { auditIp: (
           sku: true,
           unit: true,
           kind: true,
+          inheritInventoryPolicy: true,
           averageCost: true,
           accountingCost: true,
-          inventoryConfig: { select: { valuationMethod: true, allowNegativeStock: true } },
+          inventoryConfig: { select: { controlled: true, valuationMethod: true, allowNegativeStock: true } },
         },
       });
       if (!product) return null;
-      const method = methodOf(product.inventoryConfig?.valuationMethod);
+      const policy = product.inheritInventoryPolicy ? await readInventoryPolicy(tx, request.actor!.organizationId) : undefined;
+      const method = policy ? inventoryValuationMethods[policy.metodo] : methodOf(product.inventoryConfig?.valuationMethod);
       const settings = await costingSettings(tx, request.actor!.organizationId);
       const { byProduct } = await loadKardexMovements(tx, [product.id]);
-      const rows = product.kind === "PRODUCT" ? computeKardex(byProduct.get(product.id) ?? [], method) : [];
+      const rows = product.kind === "PRODUCT" && (!product.inheritInventoryPolicy || product.inventoryConfig?.controlled)
+        ? computeKardex(byProduct.get(product.id) ?? [], method, !policy)
+        : [];
       const { from, to } = parsed.data;
       const before = from ? rows.filter(row => row.date < from).at(-1) : undefined;
       const visible = rows.filter(row => (!from || row.date >= from) && (!to || row.date <= to));
@@ -536,7 +584,7 @@ export function registerKardexRoutes(app: FastifyInstance, options: { auditIp: (
           kind: product.kind,
           method,
           methodLabel: methodLabels[method],
-          allowNegativeStock: product.inventoryConfig?.allowNegativeStock ?? false,
+          allowNegativeStock: policy ? policy.stockNegativo !== "BLOQUEAR" : product.inventoryConfig?.allowNegativeStock ?? false,
           masterCost: product.accountingCost.toFixed(2),
         },
         mode: settings.mode,

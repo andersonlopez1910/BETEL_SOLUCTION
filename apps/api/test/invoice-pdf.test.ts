@@ -97,3 +97,46 @@ test("la representación incorpora el logo documental de la organización", () =
   assert.match(pdf, /\/XObject << \/Logo 7 0 R >>/);
   assert.match(pdf, /\/Subtype \/Image/);
 });
+
+test("el PDF ajusta el nombre y todas las descripciones largas en varias páginas", () => {
+  const legalName = "ORGANIZACION EMPRESARIAL DE SERVICIOS INTEGRALES Y SOLUCIONES ADMINISTRATIVAS DE COLOMBIA";
+  const lines = Array.from({ length: 24 }, (_, index) => ({
+    description: `PRODUCTO${index + 1} descripción extensa que debe mostrarse completamente y termina en FIN${index + 1}`,
+    quantity: decimal(1),
+    unitName: null,
+    unitPrice: decimal(100),
+    discountAmount: decimal(0),
+    taxRate: decimal(0),
+    lineTotal: decimal(100),
+  }));
+  const pdf = generateInvoicePdf(
+    { legalName, nit: "900999001", verificationDigit: "1", address: null, email: null },
+    { legalName: "Cliente", identificationType: "CC", identificationNumber: "123", address: null, email: null },
+    {
+      number: "1",
+      prefix: "FV-",
+      issueDate: new Date("2026-11-22T12:00:00Z"),
+      dueDate: null,
+      paymentTerm: "CASH",
+      paymentMethodCode: "10",
+      subtotal: decimal(2400),
+      discountTotal: decimal(0),
+      taxableBase: decimal(2400),
+      taxTotal: decimal(0),
+      incTotal: decimal(0),
+      total: decimal(2400),
+      notes: null,
+      dianStatus: "PENDING",
+      cufe: null,
+      lines,
+    }
+  ).toString("latin1");
+  assert.match(pdf, /\/Type \/Pages \/Kids \[[^\]]+\] \/Count [2-9]\d*/);
+  for (let index = 1; index <= lines.length; index++) {
+    assert.match(pdf, new RegExp(`PRODUCTO${index}(?:\\s|\\))`));
+    assert.match(pdf, new RegExp(`FIN${index}(?:\\s|\\))`));
+  }
+  assert.match(pdf, /ORGANIZACION EMPRESARIAL/);
+  assert.match(pdf, /COLOMBIA/);
+  assert.match(pdf, /Total a pagar/);
+});

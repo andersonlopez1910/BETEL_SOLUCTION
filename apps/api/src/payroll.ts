@@ -676,6 +676,7 @@ export function registerPayrollRoutes(app: FastifyInstance, options: { auditIp: 
       return reply.code(422).send({ error: "No se puede liquidar un período futuro." });
     try {
       const run = await withOrganizationScope(request.actor!.organizationId, async tx => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`payroll-run-number:${request.actor!.organizationId}`}))`;
         const settings = await confirmedSettings(tx, runYear);
         const overlapping = await tx.payrollRun.findFirst({
           where: {

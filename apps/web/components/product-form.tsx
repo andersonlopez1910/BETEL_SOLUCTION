@@ -20,6 +20,8 @@ import {
   type PurchaseVatTreatment,
   type SaleTaxTreatment,
 } from "@betel/contracts/tax-engine";
+import { inventoryMethods, inventorySystems, type InventoryPolicy } from "@betel/contracts/inventory-policy";
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import { apiGet, apiPost, apiPut } from "../lib/api";
 import { money } from "./billing-report-common";
@@ -29,6 +31,7 @@ import { unitLabels } from "./products";
 type Mode = "create" | "edit" | "duplicate";
 type Account = { id: string; code: string; name: string };
 type SavedProduct = {
+  inheritInventoryPolicy: boolean;
   kind: "PRODUCT" | "SERVICE";
   sku: string | null;
   name: string;
@@ -145,7 +148,7 @@ function fromSaved(saved: SavedProduct, mode: Mode): FormState {
   };
 }
 
-function YesNo({ value, onChange, label }: { value: boolean; onChange: (value: boolean) => void; label: string }) {
+function YesNo({ value, onChange, label }: { value: boolean | null; onChange: (value: boolean) => void; label: string }) {
   return (
     <span className="pf-yesno" role="radiogroup" aria-label={label}>
       {[true, false].map(option => (
@@ -183,6 +186,14 @@ export function ProductDialog({
   const [loading, setLoading] = useState(mode !== "create" && !!product?.id);
   const [state, setState] = useState<{ busy: boolean; error?: string }>({ busy: false });
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const [policy, setPolicy] = useState<InventoryPolicy | null>(null);
+  const [inheritInventoryPolicy, setInheritInventoryPolicy] = useState(mode !== "edit");
+  const [inventoryChoiceMade, setInventoryChoiceMade] = useState(mode !== "create");
+  useEffect(() => {
+    apiGet<{ data: { inventoryPolicy: InventoryPolicy | null } }>(
+      "/v1/organization/inventory-policy"
+    ).then(result => setPolicy(result.data.inventoryPolicy), () => undefined);
+  }, []);
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) => setForm(current => ({ ...current, [key]: value }));
   const input =
     (key: keyof FormState) => (event: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) =>
@@ -201,6 +212,7 @@ export function ProductDialog({
     apiGet<{ data: { product: SavedProduct } }>(`/v1/products/${product.id}/configuration`).then(
       response => {
         setForm(fromSaved(response.data.product, mode));
+        if (mode === "edit") setInheritInventoryPolicy(response.data.product.inheritInventoryPolicy);
         setLoading(false);
       },
       (error: Error) => {
@@ -229,13 +241,22 @@ export function ProductDialog({
   });
   const profit = grossProfit(sale.base, cost.accountingCost);
   const hasCost = Number(form.costAmount || 0) > 0;
+  const accountName = (id: string | undefined) => {
+    const account = accounts.find(item => item.id === id);
+    return account ? `${account.code} · ${account.name}` : "Sin cuenta disponible";
+  };
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (isProduct && !inventoryChoiceMade) {
+      setState({ busy: false, error: "Selecciona si el producto es inventariable." });
+      return;
+    }
     setState({ busy: true });
     const inventory = isProduct && form.inventoryControlled;
     const body = {
       kind: form.kind,
+      active: form.active,
       sku: form.sku.trim() || undefined,
       name: form.name.trim(),
       description: form.description.trim() || undefined,
@@ -262,9 +283,10 @@ export function ProductDialog({
         incRate: saleConfig.inc ? Number(form.incRate || 0) : undefined,
       },
       initialQuantity: mode !== "edit" && inventory && Number(form.initialQuantity) > 0 ? Number(form.initialQuantity) : undefined,
+      inheritInventoryPolicy,
       inventoryConfig: {
         controlled: inventory,
-        valuationMethod: inventory ? (form.valuationMethod as "WEIGHTED_AVERAGE" | "FIFO" | "SPECIFIC_IDENTIFICATION") : undefined,
+        valuationMethod: inventory && !inheritInventoryPolicy ? (form.valuationMethod as "WEIGHTED_AVERAGE" | "FIFO" | "SPECIFIC_IDENTIFICATION") : undefined,
         minimumStock: inventory && form.minimumStock ? Number(form.minimumStock) : undefined,
         maximumStock: inventory && form.maximumStock ? Number(form.maximumStock) : undefined,
         initialCost: hasCost ? cost.accountingCost : undefined,
@@ -273,8 +295,8 @@ export function ProductDialog({
         serialControl: inventory && form.serialControl,
       },
       accountingConfig: {
-        inventoryAccountId: (inventory && form.inventoryAccountId) || undefined,
-        costOfSalesAccountId: (inventory && form.costOfSalesAccountId) || undefined,
+        inventoryAccountId: (!inheritInventoryPolicy && inventory && form.inventoryAccountId) || undefined,
+        costOfSalesAccountId: (!inheritInventoryPolicy && inventory && form.costOfSalesAccountId) || undefined,
         incomeAccountId: form.incomeAccountId || undefined,
         vatSalesAccountId: form.vatSalesAccountId || undefined,
         returnsAccountId: form.returnsAccountId || undefined,
@@ -385,12 +407,13 @@ export function ProductDialog({
                       placeholder="8 dígitos"
                     />
                   </label>
-                  {mode === "edit" && (
-                    <label className="field">
-                      Estado
-                      <input value={form.active ? "Activo" : "Inactivo"} readOnly />
-                    </label>
-                  )}
+                  <label className="field">
+                    Estado
+                    <select value={form.active ? "active" : "inactive"} onChange={event => set("active", event.target.value === "active")}>
+                      <option value="active">Activo</option>
+                      <option value="inactive">Inactivo</option>
+                    </select>
+                  </label>
                   <label className="field pf-wide">
                     Descripción
                     <textarea value={form.description} onChange={input("description")} rows={2} maxLength={1000} />
@@ -398,18 +421,38 @@ export function ProductDialog({
                 </div>
               </section>
 
-              {isProduct && (
+              {(isProduct || inheritInventoryPolicy) && (
                 <section className="pf-card">
                   <h3>
-                    <span>B</span> Inventario
+                    <span>B</span> Tratamiento del producto
                   </h3>
                   <div className="pf-grid">
-                    <div className="field">
-                      Inventariable
-                      <YesNo value={form.inventoryControlled} onChange={value => set("inventoryControlled", value)} label="Inventariable" />
-                      <Help>Sí: Betel controla existencias, costo promedio y costo de ventas.</Help>
-                    </div>
-                    {form.inventoryControlled && (
+                    {isProduct && <div className="field">
+                      ¿Este producto es inventariable?
+                      <YesNo value={inventoryChoiceMade ? form.inventoryControlled : null} onChange={value => {
+                        setInventoryChoiceMade(true);
+                        set("inventoryControlled", value);
+                      }} label="Inventariable" />
+                      <Help>Define si Betel controla existencias. El sistema de inventario determina cuándo se reconoce el costo de venta.</Help>
+                    </div>}
+                    {inheritInventoryPolicy && (!isProduct || inventoryChoiceMade) && (
+                      <div className="field pf-wide">
+                        <strong>Configuración heredada</strong>
+                        <Help>Origen: configuración general de inventarios.</Help>
+                        {isProduct && form.inventoryControlled && policy ? <>
+                          <span>Sistema: {inventorySystems[policy.sistema]}</span>
+                          <span>Método de costeo: {inventoryMethods[policy.metodo]}</span>
+                          <span>Cuenta de inventario: {accountName(policy.cuentas.inventario)}</span>
+                          <span>Cuenta de costo de ventas: {accountName(policy.cuentas.costoVentas)}</span>
+                          <span>Bodega: Bodega principal</span>
+                          <span>Costeo al facturar: {policy.sistema === "PERMANENTE" ? "Sí" : "No, se determina al cierre"}</span>
+                        </> : !isProduct || !form.inventoryControlled ? <>
+                          <span>Cuenta de costo o gasto directo: {accountName(policy?.cuentas.consumoDirecto)}</span>
+                          <span>Control de existencias y costeo al facturar: No</span>
+                        </> : <Link href="/configuracion/inventario">Configurar política general de inventarios</Link>}
+                      </div>
+                    )}
+                    {isProduct && form.inventoryControlled && (
                       <>
                         {mode !== "edit" && (
                           <label className="field">
@@ -426,7 +469,7 @@ export function ProductDialog({
                           Stock máximo
                           <input type="number" min="0" step="0.0001" value={form.maximumStock} onChange={input("maximumStock")} />
                         </label>
-                        <label className="field">
+                        {!inheritInventoryPolicy && <><label className="field">
                           Método de costeo
                           <select value={form.valuationMethod} onChange={input("valuationMethod")}>
                             <option value="WEIGHTED_AVERAGE">Promedio ponderado</option>
@@ -438,7 +481,7 @@ export function ProductDialog({
                           Bodega inicial
                           <input value="Bodega principal" readOnly />
                           <Help>Betel maneja por ahora una sola bodega por empresa.</Help>
-                        </label>
+                        </label></>}
                         <div className="field pf-wide pf-checks">
                           <label>
                             <input type="checkbox" checked={form.lotControl} onChange={event => set("lotControl", event.target.checked)} /> Control
@@ -449,12 +492,12 @@ export function ProductDialog({
                             Fecha de vencimiento
                           </label>
                           <label>
-                            <input type="checkbox" checked={form.serialControl} onChange={event => set("serialControl", event.target.checked)} />{" "}
+                            <input type="checkbox" checked={form.serialControl || (inheritInventoryPolicy && policy?.metodo === "IDENTIFICACION_ESPECIFICA")} disabled={inheritInventoryPolicy && policy?.metodo === "IDENTIFICACION_ESPECIFICA"} onChange={event => set("serialControl", event.target.checked)} />{" "}
                             Control por serial
                           </label>
                         </div>
-                        {accountSelect("inventoryAccountId", "Cuenta de inventario", true)}
-                        {accountSelect("costOfSalesAccountId", "Cuenta de costo de ventas", true)}
+                        {!inheritInventoryPolicy && accountSelect("inventoryAccountId", "Cuenta de inventario", true)}
+                        {!inheritInventoryPolicy && accountSelect("costOfSalesAccountId", "Cuenta de costo de ventas", true)}
                       </>
                     )}
                   </div>
@@ -570,6 +613,12 @@ export function ProductDialog({
             </div>
 
             <aside className="pf-summary" aria-live="polite">
+              <h3>Resumen de parametrización</h3>
+              <dl>
+                <div><dt>Producto o servicio</dt><dd>{form.name || "Por definir"}</dd></div>
+                <div><dt>Control de existencias</dt><dd>{!isProduct || inventoryChoiceMade ? (isProduct && form.inventoryControlled ? "Sí" : "No") : "Por definir"}</dd></div>
+                <div><dt>Origen de la política</dt><dd>{inheritInventoryPolicy ? "Configuración general" : "Configuración del producto"}</dd></div>
+              </dl>
               <h3>Resumen tributario</h3>
               <dl>
                 <div>

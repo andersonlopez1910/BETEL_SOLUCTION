@@ -262,6 +262,8 @@ export const createInvoiceSchema = z
     aiu: invoiceAiuSchema.optional(), // Solo si la factura incluye AIU
     /** FE = factura electrónica de venta; POS = documento equivalente electrónico POS (mismo motor tributario). */
     documentType: z.enum(["FE", "POS"]).default("FE"),
+    voucherTypeId: z.string().uuid().optional(),
+    creationRequestId: z.string().uuid().optional(),
     /** Referencia del pedido (p. ej. «Mostrador #1839»), se imprime en la tirilla POS. */
     orderReference: z.string().trim().max(60).optional(),
   })
@@ -330,6 +332,7 @@ export const productSchema = z.preprocess(
       name: z.string().trim().min(2, "El nombre debe tener al menos 2 caracteres.").max(200),
       description: z.string().trim().max(1000).optional(),
       kind: z.enum(["PRODUCT", "SERVICE"]).default("PRODUCT"),
+      active: z.boolean().optional(),
       unit: z.string().min(1).max(10).default("UND"), // Unidad de medida
       unitPrice: z.coerce.number().nonnegative(),
       taxRate: z.coerce.number().min(0).max(100).default(19),
@@ -389,6 +392,7 @@ export const productSchema = z.preprocess(
         .optional(),
       /** Cantidad inicial (solo al crear un producto inventariable): genera el documento de saldo inicial. */
       initialQuantity: z.coerce.number().nonnegative().optional(),
+      inheritInventoryPolicy: z.boolean().optional(),
       taxConfig: z
         .object({
           appliesInc: z.boolean().default(false),
@@ -469,7 +473,7 @@ export const productSchema = z.preprocess(
           path: ["inventoryConfig", "controlled"],
           message: "Los servicios no manejan inventario físico.",
         });
-      if (value.inventoryConfig?.controlled) {
+      if (value.inventoryConfig?.controlled && !value.inheritInventoryPolicy) {
         if (!value.inventoryConfig.valuationMethod)
           ctx.addIssue({
             code: "custom",
@@ -1234,7 +1238,7 @@ export const trialBalanceQuerySchema = z
     ...reportPeriod,
     level: z.coerce
       .number()
-      .refine(value => [1, 2, 4, 6, 8].includes(value), "Nivel inválido.")
+      .refine(value => [1, 2, 4, 6, 8, 10].includes(value), "Nivel inválido.")
       .default(4),
   })
   .refine(periodInOrder, periodMessage);

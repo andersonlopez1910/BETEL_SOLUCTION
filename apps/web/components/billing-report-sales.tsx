@@ -32,6 +32,7 @@ export type InvoiceRow = {
   id: string;
   prefix: string | null;
   number: string | null;
+  voucherSnapshot?: { code: string; number: string } | null;
   issueDate: string;
   status: string;
   dianStatus: string;
@@ -68,7 +69,8 @@ const emptyFilters = (): Filters => ({ ...defaultPeriod(), customer: "", number:
 
 /** Columnas de la tabla y de la exportación (mismo orden en pantalla, CSV, XLSX y PDF). */
 export const invoiceColumns: ReportColumn<InvoiceRow>[] = [
-  { header: "Factura", value: invoiceNumber },
+  { header: "Factura", value: row => row.voucherSnapshot ? `${row.voucherSnapshot.code}-${row.voucherSnapshot.number}` : invoiceNumber(row) },
+  { header: "Número de emisión", value: invoiceNumber },
   { header: "Fecha de emisión", value: row => date(row.issueDate) },
   { header: "Cliente", value: row => row.customer.legalName },
   { header: "Identificación", value: row => `${row.customer.identificationType} ${row.customer.identificationNumber}` },
@@ -288,7 +290,7 @@ export function InvoiceTable({ rows }: { rows: InvoiceRow[] }) {
             <tr key={row.id} className={row.status === "VOID" || row.status === "REJECTED" ? "is-excluded" : undefined}>
               {invoiceColumns.map(column => (
                 <td key={column.header} className={column.money ? "num" : undefined}>
-                  {column.header === "Factura" ? <button type="button" className="invoice-document-link" onClick={() => openDocument(row.id)}>{invoiceNumber(row)} ↗</button> : column.money ? money(column.value(row) as string) : column.value(row)}
+                  {column.header === "Factura" ? <button type="button" className="invoice-document-link" onClick={() => openDocument(row.id)}>{column.value(row)} ↗</button> : column.money ? money(column.value(row) as string) : column.value(row)}
                 </td>
               ))}
               <td><button type="button" className="invoice-document-button" onClick={() => openDocument(row.id)} disabled={row.status === "DRAFT"}>◉ Ver documento</button></td>

@@ -11,6 +11,7 @@ const sections: Section[] = [
   { label: "Organización", icon: "building", intro: "Base legal, usuarios y permisos.", groups: [{ title: "Organización", items: [
     { title: "Perfil de la organización", description: "Datos legales y generales de tu empresa.", icon: "building", href: "/configuracion/organizacion", state: "Disponible" },
     { title: "Usuarios y permisos", description: "Accesos, roles y responsabilidades.", icon: "users", href: "/configuracion/usuarios", state: "Disponible" },
+    { title: "Información contable", description: "Marco de información financiera de la organización.", icon: "scale", href: "/configuracion/informacion-contable", state: "Disponible" },
   ] }] },
   { label: "DIAN y documentos", icon: "document", intro: "Configura la emisión y seguimiento de documentos electrónicos.", groups: [{ title: "Documentos electrónicos", items: [
     { title: "Facturación electrónica", description: "Ambiente y datos de transmisión.", icon: "filePlus", href: "/facturacion/nueva", state: "Requiere configuración" },
@@ -36,7 +37,7 @@ const sections: Section[] = [
   ] }] },
   { label: "Productos e inventario", icon: "box", intro: "Catálogo, precios y control de existencias.", groups: [{ title: "Catálogo e inventario", items: [
     { title: "Productos y servicios", description: "Catálogo comercial y reglas tributarias.", icon: "box", href: "/productos", state: "Disponible" },
-    { title: "Inventario", description: "Entradas, salidas y regularizaciones.", icon: "wallet", href: "/productos?tab=documentos", state: "Disponible" },
+    { title: "Inventario", description: "Política general, valoración y cuentas de inventario.", icon: "wallet", href: "/configuracion/inventario", state: "Disponible" },
     { title: "Listas de precios", description: "Estrategias de precios comerciales.", icon: "coins", state: "Próximamente" },
   ] }] },
   { label: "Contabilidad", icon: "scale", intro: "Plan de cuentas y procesos contables de Betel.", groups: [{ title: "Estructura contable", items: [

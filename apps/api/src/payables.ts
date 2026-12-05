@@ -461,6 +461,7 @@ export function registerPayableRoutes(app: FastifyInstance, options: { auditIp: 
     const documentIds = body.applications.map(item => item.purchaseDocumentId);
     try {
       const payment = await withOrganizationScope(actor.organizationId, async tx => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`supplier-payment-number:${actor.organizationId}`}))`;
         const supplier = await tx.party.findFirst({
           where: { id: body.supplierId, isSupplier: true },
           select: { id: true, legalName: true },

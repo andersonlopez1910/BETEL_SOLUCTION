@@ -243,6 +243,11 @@ enum JournalStatus {
 /// Empresa cliente de Betel. Es el límite de multitenencia: casi todo cuelga de aquí.
 model Organization {
   id                    String                 @id @default(uuid())
+  financialFramework    String?
+  inventoryPolicy       Json?
+  sectorAccounts        Json?
+  voucherTypes          Json?
+  voucherSequences      Json?
   legalName             String
   tradeName             String?
   nit                   String                 @unique
@@ -502,6 +507,7 @@ model PartyContact {
 /// Producto o servicio del catálogo de la organización.
 model Product {
   id             String                 @id @default(uuid())
+  inheritInventoryPolicy Boolean        @default(false)
   organizationId String
   sku            String?
   name           String
@@ -635,6 +641,9 @@ model Invoice {
   paymentTerm         PaymentTerm              @default(CASH)
   /// FE = factura electrónica de venta; POS = documento equivalente electrónico POS (mismo motor tributario).
   documentType        String                   @default("FE")
+  voucherSnapshot     Json?
+  creationRequestId   String?
+  creationRequestHash String?
   /// Referencia del pedido (p. ej. «Mostrador #1839»), se imprime en la tirilla POS.
   orderReference      String?
   currency            String                   @default("COP")
@@ -682,6 +691,7 @@ model Invoice {
   recurringRun        RecurringInvoiceRun?
 
   @@unique([organizationId, prefix, number])
+  @@unique([organizationId, creationRequestId])
   @@index([organizationId, status, issueDate])
   /// Reporte de facturación por cliente (agrupa por customerId dentro de un período).
   @@index([organizationId, customerId, issueDate])
@@ -748,6 +758,7 @@ model DocumentEmail {
 
 /// Línea (ítem) de una factura de venta.
 model InvoiceLine {
+  inventoryPosting Json?
   id           String   @id @default(uuid())
   invoiceId    String
   productId    String?
@@ -1250,6 +1261,7 @@ model PurchaseDocument {
 
 /// Línea de un documento de compra o gasto (mismos campos que InvoiceLine).
 model PurchaseLine {
+  inventoryPosting Json?
   id                 String           @id @default(uuid())
   purchaseDocumentId String
   productId          String?

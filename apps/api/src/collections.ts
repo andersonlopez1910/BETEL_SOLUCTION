@@ -620,6 +620,7 @@ export function registerCollectionRoutes(app: FastifyInstance, options: { auditI
     const invoiceIds = body.applications.map(item => item.invoiceId);
     try {
       const receipt = await withOrganizationScope(actor.organizationId, async tx => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`cash-receipt-number:${actor.organizationId}`}))`;
         const customer = await tx.party.findFirst({
           where: { id: body.customerId, isCustomer: true },
           select: { id: true, legalName: true },

@@ -31,6 +31,8 @@ import { allowPermission } from "./auth.js";
 import { assertBalanced, calculateDocumentTotals, ensureDefaultAccounts } from "./accounting.js";
 import { RECEIPT_ROLES } from "./collections.js";
 import { syncKardex } from "./kardex.js";
+import { lockInventoryPolicy, readInventoryPolicy } from "./inventory-policy.js";
+import { randomUUID } from "node:crypto";
 import { EXPORT_LIMIT, REPORT_EXPORT_ROLES, REPORT_VIEW_ROLES, resolvePeriod } from "./reports.js";
 
 type Tx = Prisma.TransactionClient;
@@ -92,6 +94,7 @@ export async function createPurchaseDocument(
   actor: { organizationId: string; sub: string },
   body: CreatePurchaseInput
 ) {
+  await lockInventoryPolicy(tx, actor.organizationId);
   const supplier = await tx.party.findFirst({
     where: { id: body.supplierId, isSupplier: true, active: true },
     select: { id: true, legalName: true },
@@ -107,6 +110,7 @@ export async function createPurchaseDocument(
       `La factura ${body.supplierInvoiceNumber} de este proveedor ya está registrada (${purchaseNumber(duplicate.number)}).`
     );
   const totals = calculateDocumentTotals(body.lines);
+  const lineIds = totals.lines.map(() => randomUUID());
   const organization = await tx.organization.findUniqueOrThrow({
     where: { id: actor.organizationId },
     select: { currency: true },
@@ -130,7 +134,8 @@ export async function createPurchaseDocument(
       notes: body.notes || undefined,
       createdById: actor.sub,
       lines: {
-        create: totals.lines.map(line => ({
+        create: totals.lines.map((line, index) => ({
+          id: lineIds[index]!,
           productId: line.productId,
           description: line.description,
           quantity: line.quantity,
@@ -143,10 +148,52 @@ export async function createPurchaseDocument(
     },
   });
   const accounts = await ensureDefaultAccounts(tx, actor.organizationId);
-  const lines = purchaseJournalLines(
+  let lines = purchaseJournalLines(
     { type: body.type, paymentTerm: body.paymentMethod, total: totals.total, taxTotal: totals.taxTotal },
     accounts
   );
+  const productIds = body.lines.flatMap(line => line.productId ? [line.productId] : []);
+  const products = await tx.product.findMany({
+    where: { id: { in: productIds }, organizationId: actor.organizationId },
+    select: { id: true, name: true, inheritInventoryPolicy: true, deductibleTreatment: true, deductiblePct: true, inventoryConfig: { select: { controlled: true } } },
+  });
+  const byId = new Map(products.map(product => [product.id, product]));
+  if (productIds.some(id => !byId.has(id))) throw httpError(422, "Hay productos que no pertenecen a esta organización.");
+  if (products.some(product => product.inheritInventoryPolicy)) {
+    const policy = await readInventoryPolicy(tx, actor.organizationId);
+    if (!policy || policy.fechaEfectiva > dateOnly(body.issueDate)) throw httpError(422, "La fecha del documento requiere una política general de inventarios vigente.");
+    const roundMoney = (value: number) => new Prisma.Decimal(value).toDecimalPlaces(2).toNumber();
+    const postings: { id: string; data: Prisma.InputJsonObject }[] = [];
+    const debits = totals.lines.flatMap((line, index) => {
+      const product = line.productId ? byId.get(line.productId) : undefined;
+      const configured = product?.inheritInventoryPolicy;
+      const key = product?.inventoryConfig?.controlled ? policy.sistema === "PERMANENTE" ? "inventario" : "compras" : "consumoDirecto";
+      const accountId = configured ? policy.cuentas[key] : accounts[body.type === "PURCHASE" ? "143505" : "519595"]!.id;
+      if (!accountId) throw httpError(422, `Configura la cuenta de costo o gasto directo para registrar la compra de ${product?.name}.`);
+      if (configured && product.inventoryConfig?.controlled && body.type !== "PURCHASE")
+        throw httpError(422, `Registra ${product.name} en un documento de compra para actualizar existencias.`);
+      const base = roundMoney(line.gross - line.discount);
+      const invoiceVat = roundMoney(line.total - base);
+      const deduction = configured && product.deductibleTreatment === "NO_DESCONTABLE" ? 0
+        : configured && product.deductibleTreatment === "DESCONTABLE_PARCIAL" ? Number(product.deductiblePct) / 100 : 1;
+      const recoverable = Math.max(0, roundMoney(invoiceVat * deduction));
+      const debit = roundMoney(line.total - recoverable);
+      if (configured) {
+        postings.push({ id: lineIds[index]!, data: { accountId, cost: debit, recoverable, system: policy.sistema, method: policy.metodo, effectiveDate: policy.fechaEfectiva } });
+      }
+      return [
+        { accountId, debit, credit: 0, memo: line.description },
+        ...(recoverable > 0 ? [{ accountId: accounts["240810"]!.id, debit: recoverable, credit: 0, memo: "IVA descontable" }] : []),
+      ];
+    });
+    const activeAccountCount = await tx.account.count({
+      where: { organizationId: actor.organizationId, active: true, id: { in: [...new Set(debits.map(line => line.accountId))] } },
+    });
+    if (activeAccountCount !== new Set(debits.map(line => line.accountId)).size)
+      throw httpError(422, "Hay cuentas inactivas o que ya no existen en la política de inventarios.");
+    for (const item of postings) await tx.purchaseLine.update({ where: { id: item.id }, data: { inventoryPosting: item.data } });
+    lines = [...debits, lines.at(-1)!];
+  }
   assertBalanced(lines);
   await tx.journalEntry.create({
     data: {
@@ -490,6 +537,7 @@ export function registerPurchaseRoutes(app: FastifyInstance, options: { auditIp:
         .send({ error: "Indica el motivo de la anulación (mínimo 3 caracteres).", details: parsed.error.flatten() });
     const actor = request.actor!;
     const voided = await withOrganizationScope(actor.organizationId, async tx => {
+      await lockInventoryPolicy(tx, actor.organizationId);
       const document = await tx.purchaseDocument.findFirst({
         where: { id: request.params.id, status: "ACTIVE" },
         include: { supplier: { select: { legalName: true } } },
@@ -501,16 +549,14 @@ export function registerPurchaseRoutes(app: FastifyInstance, options: { auditIp:
       });
       if (paid)
         throw httpError(409, "Este documento tiene pagos registrados. Anula primero los comprobantes de egreso.");
-      const accounts = await ensureDefaultAccounts(tx, actor.organizationId);
-      const reversed = purchaseJournalLines(
-        {
-          type: document.type,
-          paymentTerm: document.paymentTerm,
-          total: document.total.toNumber(),
-          taxTotal: document.taxTotal.toNumber(),
-        },
-        accounts
-      ).map(line => ({ ...line, debit: line.credit, credit: line.debit, memo: `Reversión: ${line.memo}` }));
+      const original = await tx.journalEntry.findFirst({
+        where: { organizationId: actor.organizationId, reference: purchaseNumber(document.number), sourceType: "PurchaseDocument", sourceId: document.id },
+        include: { lines: true },
+      });
+      if (!original) throw httpError(409, "No se encontró el asiento original de la compra.");
+      const reversed = original.lines.map(line => ({
+        accountId: line.accountId, debit: line.credit.toNumber(), credit: line.debit.toNumber(), memo: `Reversión: ${line.memo ?? ""}`,
+      }));
       assertBalanced(reversed);
       await tx.journalEntry.create({
         data: {

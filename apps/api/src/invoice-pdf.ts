@@ -62,7 +62,8 @@ const clipped = (value: string, length: number) =>
 
 /** Representación gráfica corporativa persistida; no afirma validación DIAN mientras esté pendiente. */
 export function generateInvoicePdf(organization: OrganizationPdf, customer: CustomerPdf, invoice: InvoicePdf) {
-  const lines: string[] = [];
+  const pages: string[][] = [[]];
+  let lines = pages[0]!;
   const logo = asJpegLogo(organization.logoData);
   const text = (x: number, y: number, value: string, size = 9, bold = false, color = "0.05 0.11 0.27") =>
     lines.push(`${color} rg BT /${bold ? "F2" : "F1"} ${size} Tf ${x} ${y} Td (${esc(value)}) Tj ET`);
@@ -90,7 +91,7 @@ export function generateInvoicePdf(organization: OrganizationPdf, customer: Cust
   rect(18, 18, 576, 806, "1 1 1");
   stroke(18, 18, 576, 806, "0.78 0.84 0.92");
   // Marca y emisor. El logo cargado en el perfil reemplaza la marca por defecto.
-  const issuerX = logo ? 170 : 176;
+  const issuerX = 160;
   if (logo) {
     const scale = Math.min(122 / logo.width, 42 / logo.height);
     const width = logo.width * scale,
@@ -99,18 +100,34 @@ export function generateInvoicePdf(organization: OrganizationPdf, customer: Cust
   } else {
     rect(34, 760, 24, 24, "0.02 0.45 0.94");
     text(39, 765, "B", 19, true, "1 1 1");
-    text(62, 770, "BETEL", 17, true, "0.03 0.18 0.50");
-    text(112, 770, "Solution", 15, false, "0.06 0.14 0.30");
+    text(62, 770, "BETEL", 14, true, "0.03 0.18 0.50");
+    text(112, 770, "Solution", 9, false, "0.06 0.14 0.30");
   }
-  text(issuerX, 780, clipped(organization.legalName, 31), 9, true);
+  const issuerName = wrapText(organization.legalName, 220, 9, true);
+  issuerName.forEach((line, index) => text(issuerX, 780 - index * 11, line, 9, true));
+  const headerOffset = (issuerName.length - 1) * 11;
   text(
     issuerX,
-    767,
+    767 - headerOffset,
     `NIT ${organization.nit}${organization.verificationDigit ? "-" + organization.verificationDigit : ""}`,
     7
   );
-  text(issuerX, 755, clipped(organization.address ?? "Dirección no registrada", 39), 7, false, "0.22 0.31 0.46");
-  text(issuerX, 743, clipped(organization.email ?? "Correo no registrado", 39), 7, false, "0.22 0.31 0.46");
+  text(
+    issuerX,
+    755 - headerOffset,
+    clipped(organization.address ?? "Dirección no registrada", 39),
+    7,
+    false,
+    "0.22 0.31 0.46"
+  );
+  text(
+    issuerX,
+    743 - headerOffset,
+    clipped(organization.email ?? "Correo no registrado", 39),
+    7,
+    false,
+    "0.22 0.31 0.46"
+  );
   // Documento.
   const documentX = 392,
     documentRight = 565;
@@ -122,51 +139,84 @@ export function generateInvoicePdf(organization: OrganizationPdf, customer: Cust
   textRight(documentRight - 10, 747, invoice.issueDate.toISOString().slice(0, 10), 6.5);
   text(documentX + 10, 735, "Estado", 6.5, false, "0.22 0.31 0.46");
   textRight(documentRight - 10, 735, dianStatus, 6.5, true, issued ? "0.06 0.52 0.25" : "0.68 0.38 0.02");
-  divider(34, 725, 576);
+  divider(34, 725 - headerOffset, 576);
   // Cliente / forma de pago.
-  rect(34, 633, 332, 78, "0.96 0.98 1");
-  stroke(34, 633, 332, 78);
-  rect(378, 633, 197, 78, "0.96 0.98 1");
-  stroke(378, 633, 197, 78);
-  text(44, 694, "Cliente", 8, true, "0.19 0.29 0.45");
-  text(44, 678, clipped(customer.legalName, 42), 12, true);
-  text(44, 664, `${customer.identificationType} ${customer.identificationNumber}`, 8);
-  text(44, 651, clipped(customer.email ?? "Correo no registrado", 45), 7, false, "0.25 0.35 0.52");
-  text(44, 640, clipped(customer.address ?? "Dirección no registrada", 47), 7, false, "0.25 0.35 0.52");
-  text(389, 694, "Forma de pago", 8, true, "0.19 0.29 0.45");
-  text(389, 678, invoice.paymentTerm === "CREDIT" ? "Crédito" : "Contado", 8, true);
-  text(389, 663, `Medio de pago: ${method}`, 7);
+  rect(34, 633 - headerOffset, 332, 78, "0.96 0.98 1");
+  stroke(34, 633 - headerOffset, 332, 78);
+  rect(378, 633 - headerOffset, 197, 78, "0.96 0.98 1");
+  stroke(378, 633 - headerOffset, 197, 78);
+  text(44, 694 - headerOffset, "Cliente", 8, true, "0.19 0.29 0.45");
+  text(44, 678 - headerOffset, clipped(customer.legalName, 42), 12, true);
+  text(44, 664 - headerOffset, `${customer.identificationType} ${customer.identificationNumber}`, 8);
+  text(44, 651 - headerOffset, clipped(customer.email ?? "Correo no registrado", 45), 7, false, "0.25 0.35 0.52");
+  text(44, 640 - headerOffset, clipped(customer.address ?? "Dirección no registrada", 47), 7, false, "0.25 0.35 0.52");
+  text(389, 694 - headerOffset, "Forma de pago", 8, true, "0.19 0.29 0.45");
+  text(389, 678 - headerOffset, invoice.paymentTerm === "CREDIT" ? "Crédito" : "Contado", 8, true);
+  text(389, 663 - headerOffset, `Medio de pago: ${method}`, 7);
   text(
     389,
-    650,
+    650 - headerOffset,
     `Estado DIAN: ${issued ? "Validada" : "Enviada - pendiente"}`,
     7,
     false,
     issued ? "0.06 0.52 0.25" : "0.68 0.38 0.02"
   );
   // Tabla de ítems.
-  rect(34, 603, 541, 20, "0.89 0.94 1");
-  text(42, 610, "#", 7, true);
-  text(63, 610, "Producto / Servicio", 7, true);
-  text(230, 610, "Descripción", 7, true);
-  text(390, 610, "Cant.", 7, true);
-  text(433, 610, "Valor unitario", 7, true);
-  text(510, 610, "IVA", 7, true);
-  text(548, 610, "Total", 7, true);
-  let y = 585;
-  invoice.lines.slice(0, 9).forEach((line, index) => {
-    text(42, y, String(index + 1), 7, true);
-    text(63, y, clipped(line.description, 25), 7);
-    text(230, y, clipped(line.description, 23), 7, false, "0.22 0.31 0.46");
-    text(390, y, line.quantity.toFixed(2), 7, true);
-    text(433, y, money(line.unitPrice), 7, true);
-    text(510, y, `${line.taxRate.toFixed(0)}%`, 7, true);
-    text(548, y, money(line.lineTotal), 7, true);
-    divider(34, y - 9, 575);
-    y -= 20;
+  const tableHeader = (top: number) => {
+    rect(34, top - 20, 541, 20, "0.89 0.94 1");
+    text(42, top - 13, "#", 7, true);
+    text(63, top - 13, "Producto / Servicio", 7, true);
+    text(215, top - 13, "Descripción", 7, true);
+    textRight(403, top - 13, "Cant.", 7, true);
+    textRight(470, top - 13, "Valor unitario", 7, true);
+    textRight(503, top - 13, "IVA", 7, true);
+    textRight(570, top - 13, "Total", 7, true);
+  };
+  const newPage = () => {
+    lines = [];
+    pages.push(lines);
+    rect(0, 0, 612, 842, "0.97 0.98 1");
+    rect(18, 18, 576, 806, "1 1 1");
+    stroke(18, 18, 576, 806, "0.78 0.84 0.92");
+  };
+  tableHeader(623 - headerOffset);
+  let y = 585 - headerOffset;
+  invoice.lines.forEach((line, index) => {
+    const product = wrapText(line.description, 142, 7, false);
+    const description = wrapText(line.description, 154, 7, false);
+    const height = Math.max(product.length, description.length);
+    if (height <= 56 && y - (height - 1) * 10 < 210) {
+      newPage();
+      tableHeader(798);
+      y = 760;
+    }
+    for (let offset = 0; offset < height;) {
+      if (y < 210) {
+        newPage();
+        tableHeader(798);
+        y = 760;
+      }
+      const count = Math.min(height - offset, Math.floor((y - 210) / 10) + 1);
+      if (offset === 0) {
+        text(42, y, String(index + 1), 7, true);
+        textRight(403, y, line.quantity.toFixed(2), 7, true);
+        textRight(470, y, money(line.unitPrice), 7, true);
+        textRight(503, y, `${line.taxRate.toFixed(0)}%`, 7, true);
+        textRight(570, y, money(line.lineTotal), 7, true);
+      }
+      for (let part = 0; part < count; part++) {
+        if (product[offset + part]) text(63, y - part * 10, product[offset + part]!, 7);
+        if (description[offset + part])
+          text(215, y - part * 10, description[offset + part]!, 7, false, "0.22 0.31 0.46");
+      }
+      y -= count * 10;
+      offset += count;
+    }
+    divider(34, y - 3, 575);
+    y -= 10;
   });
   // Totales: una columna de valores común evita que el importe final se desplace.
-  const totalsTop = Math.min(420, y - 10);
+  let totalsTop = Math.min(420, y - 10);
   const totalsX = 382,
     totalsWidth = 193,
     totalsValueRight = 563,
@@ -190,6 +240,10 @@ export function generateInvoicePdf(organization: OrganizationPdf, customer: Cust
     ["IVA", money(invoice.taxTotal)],
     ...(Number(invoice.incTotal.toFixed(2)) > 0 ? [["INC", money(invoice.incTotal)]] : []),
   ];
+  if (totalsTop - totalRows.length * totalsRowHeight - 20 < 195) {
+    newPage();
+    totalsTop = 760;
+  }
   const payableY = totalsTop - totalRows.length * totalsRowHeight - 11;
   rect(totalsX, payableY - 9, totalsWidth, totalRows.length * totalsRowHeight + 34, "0.98 0.99 1");
   stroke(totalsX, payableY - 9, totalsWidth, totalRows.length * totalsRowHeight + 34);
@@ -227,11 +281,14 @@ export function generateInvoicePdf(organization: OrganizationPdf, customer: Cust
   text(500, footerY + 45, "DIAN", 22, true, issued ? "0.03 0.58 0.34" : "0.24 0.41 0.74");
   text(493, footerY + 29, issued ? "Factura validada" : "Validación pendiente", 7, true, "0.22 0.31 0.46");
 
-  const stream = lines.join("\n");
+  const stream = pages[0]!.join("\n");
+  const extraPageStart = logo ? 8 : 7;
+  const pageIds = [3, ...pages.slice(1).map((_, index) => extraPageStart + index * 2)];
+  const pageResources = `<< /Font << /F1 4 0 R /F2 5 0 R >>${logo ? " /XObject << /Logo 7 0 R >>" : ""} >>`;
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
-    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] /Resources << /Font << /F1 4 0 R /F2 5 0 R >>${logo ? " /XObject << /Logo 7 0 R >>" : ""} >> /Contents 6 0 R >>`,
+    `<< /Type /Pages /Kids [${pageIds.map(id => `${id} 0 R`).join(" ")}] /Count ${pages.length} >>`,
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] /Resources ${pageResources} /Contents 6 0 R >>`,
     "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
     "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>",
     `<< /Length ${Buffer.byteLength(stream, "latin1")} >>\nstream\n${stream}\nendstream`,
@@ -240,6 +297,13 @@ export function generateInvoicePdf(organization: OrganizationPdf, customer: Cust
     objects.push(
       `<< /Type /XObject /Subtype /Image /Width ${logo.width} /Height ${logo.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${logo.bytes.length} >>\nstream\n${logo.bytes.toString("latin1")}\nendstream`
     );
+  for (const [index, page] of pages.slice(1).entries()) {
+    const content = page.join("\n");
+    objects.push(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] /Resources ${pageResources} /Contents ${pageIds[index + 1]! + 1} 0 R >>`,
+      `<< /Length ${Buffer.byteLength(content, "latin1")} >>\nstream\n${content}\nendstream`
+    );
+  }
   let pdf = "%PDF-1.4\n";
   const offsets = [0];
   objects.forEach((object, index) => {
@@ -288,13 +352,40 @@ function asJpegLogo(data: string | null | undefined): JpegLogo | null {
 /** Aproximación suficiente para alinear montos con las fuentes Helvetica incorporadas. */
 function estimatedTextWidth(value: string, size: number, bold: boolean) {
   const narrow = " ilI1.,:;|'";
-  const wide = "MW@%#";
+  const wide = "MWmw@%#";
   const factor = bold ? 1.03 : 1;
   return [...value].reduce(
     (width, character) =>
-      width + (narrow.includes(character) ? 0.28 : wide.includes(character) ? 0.88 : 0.56) * size * factor,
+      width +
+      (narrow.includes(character) ? 0.28 : wide.includes(character) ? 1 : /[A-ZÁÉÍÓÚÑ]/.test(character) ? 0.72 : 0.56) *
+        size *
+        factor,
     0
   );
+}
+
+/** Ajusta líneas sin perder palabras y divide identificadores largos cuando no caben. */
+function wrapText(value: string, width: number, size: number, bold: boolean): string[] {
+  const result: string[] = [];
+  let line = "";
+  for (const word of value.trim().split(/\s+/).filter(Boolean)) {
+    const combined = line ? `${line} ${word}` : word;
+    if (estimatedTextWidth(combined, size, bold) <= width) {
+      line = combined;
+      continue;
+    }
+    if (line) result.push(line);
+    line = "";
+    for (const character of word) {
+      if (line && estimatedTextWidth(line + character, size, bold) > width) {
+        result.push(line);
+        line = "";
+      }
+      line += character;
+    }
+  }
+  if (line) result.push(line);
+  return result.length ? result : [""];
 }
 
 function drawQr(lines: string[], x: number, y: number, seed: string) {

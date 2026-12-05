@@ -31,6 +31,7 @@ import {
 import { allowPermission, type MembershipRole } from "./auth.js";
 import { assertBalanced, ensureDefaultAccounts } from "./accounting.js";
 import { syncKardex } from "./kardex.js";
+import { lockInventoryPolicy, readInventoryPolicy } from "./inventory-policy.js";
 import { EXPORT_LIMIT, REPORT_EXPORT_ROLES, REPORT_VIEW_ROLES, todayIn } from "./reports.js";
 
 type Tx = Prisma.TransactionClient;
@@ -221,16 +222,19 @@ export async function createInventoryDocument(
   actor: { organizationId: string; sub: string },
   body: CreateInventoryDocumentInput
 ) {
+  await lockInventoryPolicy(tx, actor.organizationId);
   if (body.date > todayIn("America/Bogota")) throw httpError(422, "La fecha de elaboración no puede ser futura.");
   const products = await tx.product.findMany({
     where: { id: { in: body.lines.map(line => line.productId) } },
-    select: { id: true, name: true, kind: true, active: true },
+    select: { id: true, name: true, kind: true, active: true, inheritInventoryPolicy: true, inventoryConfig: { select: { controlled: true } } },
   });
   const byId = new Map(products.map(product => [product.id, product]));
   for (const line of body.lines) {
     const product = byId.get(line.productId);
     if (!product) throw httpError(404, "Uno de los productos no existe en esta organización.");
     if (product.kind !== "PRODUCT") throw httpError(422, `${product.name} es un servicio: no maneja inventario.`);
+    if (product.inheritInventoryPolicy && !product.inventoryConfig?.controlled)
+      throw httpError(422, `${product.name} no maneja inventario.`);
     if (!product.active) throw httpError(422, `${product.name} está inactivo.`);
   }
   if (body.type === "INITIAL") {
@@ -272,7 +276,24 @@ export async function createInventoryDocument(
     },
   });
   const accounts = await ensureDefaultAccounts(tx, actor.organizationId);
-  const journal = inventoryJournalLines(body.type, values, accounts);
+  const policy = products.some(product => product.inheritInventoryPolicy)
+    ? await readInventoryPolicy(tx, actor.organizationId)
+    : undefined;
+  if (products.some(product => product.inheritInventoryPolicy) && (!policy || policy.fechaEfectiva > dateOnly(body.date)))
+    throw httpError(422, "La fecha del movimiento requiere una política general de inventarios vigente.");
+  const journal = policy ? values.lines.flatMap(line => {
+    const amounts = { inflow: line.direction === "IN" ? line.total : 0, outflow: line.direction === "OUT" ? line.total : 0 };
+    if (!byId.get(line.productId)?.inheritInventoryPolicy) return inventoryJournalLines(body.type, amounts, accounts);
+    if (policy.sistema === "PERIODICO" && body.type !== "INITIAL") return [];
+    const configured = { ...accounts, "143505": { id: policy.cuentas.inventario! } };
+    if (policy.sistema === "PERMANENTE") {
+      Object.assign(configured, {
+        "429595": { id: policy.cuentas.ajustePositivo! },
+        "519595": { id: policy.cuentas.ajusteNegativo! },
+      });
+    }
+    return inventoryJournalLines(body.type, amounts, configured);
+  }) : inventoryJournalLines(body.type, values, accounts);
   if (journal.length) {
     assertBalanced(journal);
     await tx.journalEntry.create({
@@ -482,27 +503,23 @@ export function registerInventoryRoutes(app: FastifyInstance, options: { auditIp
       return reply.code(422).send({ error: "Indica el motivo de la anulación (mínimo 3 caracteres)." });
     if (!validId(request.params.id)) return reply.code(404).send({ error: "Documento vigente no encontrado." });
     const voided = await withOrganizationScope(request.actor!.organizationId, async tx => {
+      await lockInventoryPolicy(tx, request.actor!.organizationId);
       const document = await tx.inventoryDocument.findFirst({
         where: { id: request.params.id, status: "ACTIVE" },
         include: { lines: { select: { direction: true, total: true, productId: true } } },
       });
       if (!document) return null;
-      const values = {
-        inflow: document.lines
-          .filter(line => line.direction === "IN")
-          .reduce((sum, line) => sum + line.total.toNumber(), 0),
-        outflow: document.lines
-          .filter(line => line.direction === "OUT")
-          .reduce((sum, line) => sum + line.total.toNumber(), 0),
-      };
-      const accounts = await ensureDefaultAccounts(tx, request.actor!.organizationId);
-      const reversed = inventoryJournalLines(document.type, values, accounts).map(line => ({
-        ...line,
-        debit: line.credit,
-        credit: line.debit,
-        memo: `Anulación: ${line.memo}`,
-      }));
       const display = inventoryNumber(document.type, document.number);
+      const original = await tx.journalEntry.findFirst({
+        where: { organizationId: request.actor!.organizationId, reference: display, sourceType: "InventoryDocument", sourceId: document.id },
+        include: { lines: true },
+      });
+      const reversed = (original?.lines ?? []).map(line => ({
+        accountId: line.accountId,
+        debit: line.credit.toNumber(),
+        credit: line.debit.toNumber(),
+        memo: `Anulación: ${line.memo ?? ""}`,
+      }));
       if (reversed.length) {
         assertBalanced(reversed);
         await tx.journalEntry.create({

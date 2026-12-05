@@ -8,6 +8,7 @@
  */
 import { Prisma } from "@betel/db";
 import { inventoryNumber } from "../inventory.js";
+import { inventoryTrackedProduct } from "../inventory-policy.js";
 import {
   accumulate,
   BILLED,
@@ -43,7 +44,7 @@ async function stockMoves(tx: Tx, until: Date, productId?: string): Promise<Stoc
     tx.purchaseLine.findMany({
       where: {
         ...product,
-        product: { kind: "PRODUCT" },
+        product: inventoryTrackedProduct,
         purchaseDocument: { status: "ACTIVE", type: "PURCHASE", issueDate: { lte: until } },
       },
       select: {
@@ -55,7 +56,7 @@ async function stockMoves(tx: Tx, until: Date, productId?: string): Promise<Stoc
     tx.inventoryLine.findMany({
       where: {
         ...(productId && { productId }),
-        product: { kind: "PRODUCT" },
+        product: inventoryTrackedProduct,
         document: { status: "ACTIVE", date: { lte: until } },
       },
       select: {
@@ -68,7 +69,7 @@ async function stockMoves(tx: Tx, until: Date, productId?: string): Promise<Stoc
     tx.invoiceLine.findMany({
       where: {
         ...product,
-        product: { kind: "PRODUCT" },
+        product: inventoryTrackedProduct,
         invoice: { status: { in: [...BILLED] }, issueDate: { lte: until } },
       },
       select: {

@@ -9,14 +9,17 @@
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
+import { accountCatalogs, type AccountCatalog } from "../lib/account-catalogs";
+import { accountGuidance } from "../lib/account-guidance";
 import { apiDelete, apiPost, apiPut } from "../lib/api";
 import { exportReport, type ReportColumn } from "../lib/report-export";
 import { money, ReportStatus, useReport, useSession } from "./billing-report-common";
-import { ProcessGroups } from "./ledger-processes";
+import { ProcessGroups, VoucherCategories } from "./ledger-processes";
 
 const tabs = [
   ["cuentas", "Cuentas contables"],
-  ["procesos", "Más procesos"],
+  ["procesos", "Tipos de comprobantes"],
+  ["parametros", "Parámetros"],
 ] as const;
 
 export function AccountingModule() {
@@ -37,7 +40,7 @@ export function AccountingModule() {
           </Link>
         ))}
       </nav>
-      {slug === "cuentas" ? <ChartOfAccounts /> : <MoreProcesses />}
+      {slug === "cuentas" ? <ChartOfAccounts /> : slug === "procesos" ? <VoucherCategories /> : <ProcessGroups />}
     </div>
   );
 }
@@ -46,7 +49,7 @@ type ChartNode = {
   code: string;
   name: string;
   id: string | null;
-  level: "CLASS" | "GROUP" | "ACCOUNT" | "SUBACCOUNT" | "AUXILIARY";
+  level: "CLASS" | "GROUP" | "ACCOUNT" | "SUBACCOUNT" | "AUXILIARY" | "DETAIL";
   nature: "DEBIT" | "CREDIT";
   source: "PUC" | "ORG";
   active: boolean;
@@ -59,12 +62,19 @@ type ChartNode = {
   balance: string;
 };
 
+type CatalogNode = Pick<ChartNode, "code" | "name" | "level" | "hasChildren"> & {
+  officialCode: string;
+};
+
+const catalogLevels = { 1: "CLASS", 2: "GROUP", 4: "ACCOUNT", 6: "SUBACCOUNT" } as const;
+
 const levelLabels: Record<ChartNode["level"], string> = {
   CLASS: "Clase",
   GROUP: "Grupo",
   ACCOUNT: "Cuenta",
   SUBACCOUNT: "Subcuenta",
   AUXILIARY: "Auxiliar",
+  DETAIL: "Subcuenta del auxiliar",
 };
 const childLabel: Partial<Record<ChartNode["level"], string>> = {
   GROUP: "cuenta",
@@ -72,7 +82,7 @@ const childLabel: Partial<Record<ChartNode["level"], string>> = {
   SUBACCOUNT: "auxiliar",
 };
 const parentOf = (code: string) => (code.length <= 1 ? null : code.length === 2 ? code.slice(0, 1) : code.slice(0, -2));
-const depth = (code: string) => ({ 1: 0, 2: 1, 4: 2, 6: 3 })[code.length] ?? 4;
+const depth = (code: string) => ({ 1: 0, 2: 1, 4: 2, 6: 3, 8: 4, 10: 5 })[code.length] ?? 4;
 
 const exportColumns: ReportColumn<ChartNode>[] = [
   { header: "Código", value: node => node.code },
@@ -86,11 +96,99 @@ const exportColumns: ReportColumn<ChartNode>[] = [
   { header: "Saldo", value: node => node.balance, money: true },
 ];
 
+const catalogColumns: ReportColumn<CatalogNode>[] = [
+  { header: "Código", value: node => node.officialCode },
+  { header: "Cuenta contable", value: node => node.name },
+  { header: "Nivel", value: node => levelLabels[node.level] },
+];
+
 function ChartOfAccounts() {
+  const [sector, setSector] = useState<"comercial" | "cooperativo" | "salud">("comercial");
+  const settings = useReport<{ data: { financialFramework: string | null } }>(
+    sector === "salud" ? "/v1/organization/inventory-policy" : null
+  );
+  const framework = settings.data?.data.financialFramework;
+  const healthCatalog = framework === "GRUPO_1" ? "salud-1" : framework === "GRUPO_3" ? "salud-3" : "salud-2";
+  const catalog: AccountCatalog = sector === "salud" ? healthCatalog : sector;
+
+  return (
+    <section className="panel accounting-panel">
+      <div className="accounting-catalog-toolbar">
+        <div>
+          <h2>Plan de cuentas</h2>
+          <p>Consulta el catálogo de cuentas por sector.</p>
+        </div>
+        <div className="accounting-catalog-controls">
+          <label className="field">
+            Sector económico
+            <select value={sector} onChange={event => setSector(event.target.value as typeof sector)}>
+              <option value="comercial">Comercial</option>
+              <option value="cooperativo">Cooperativo</option>
+              <option value="salud">Salud</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      {sector === "salud" && (!settings.data || settings.error) ? (
+        <ReportStatus loading={!settings.error} error={settings.error} />
+      ) : (
+        <AccountChart key={catalog} catalog={catalog} />
+      )}
+    </section>
+  );
+}
+
+function AccountChart({ catalog }: { catalog: AccountCatalog | null }) {
   const { company, canExport, canAccounting: canEdit } = useSession();
-  const linkedAccount = useSearchParams().get("account") ?? "";
-  const report = useReport<{ data: ChartNode[] }>("/v1/accounting/chart");
-  const nodes = report.data?.data ?? [];
+  const accountParam = useSearchParams().get("account") ?? "";
+  const linkedAccount = catalog === "comercial" ? accountParam : "";
+  const report = useReport<{ data: ChartNode[] }>(catalog ? null : "/v1/accounting/chart");
+  const sectorReport = useReport<{ data: { sector: AccountCatalog; code: string; name: string }[] }>(
+    catalog ? "/v1/accounting/sector-accounts" : null
+  );
+  const [catalogData, setCatalogData] = useState<{ nodes?: CatalogNode[]; error?: string }>({});
+  const reference = catalog ? accountCatalogs[catalog] : null;
+  useEffect(() => {
+    if (!reference) return;
+    let cancelled = false;
+    reference
+      .load()
+      .then(({ default: rows }) => {
+        if (cancelled) return;
+        const parents = new Set(rows.map(([code]) => parentOf(code!)));
+        setCatalogData({
+          nodes: rows.map(([code, name]) => ({
+            code: code!,
+            name: name!,
+            level: catalogLevels[code!.length as keyof typeof catalogLevels],
+            hasChildren: parents.has(code!),
+            officialCode: catalog === "cooperativo" ? code!.padEnd(6, "0") : code!,
+          })),
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setCatalogData({ error: "No se pudo cargar el catálogo de cuentas." });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [catalog, reference]);
+  const nodes = useMemo(() => {
+    if (!catalog) return report.data?.data ?? [];
+    const official = catalogData.nodes ?? [];
+    const custom = (sectorReport.data?.data ?? []).filter(row => row.sector === catalog);
+    const parents = new Set(custom.map(row => parentOf(row.code)));
+    return [
+      ...official.map(item => ({ ...item, hasChildren: item.hasChildren || parents.has(item.code) })),
+      ...custom.map(item => ({
+        code: item.code,
+        officialCode: item.code,
+        name: item.name,
+        level: (item.code.length === 8 ? "AUXILIARY" : "DETAIL") as ChartNode["level"],
+        hasChildren: parents.has(item.code),
+      })),
+    ].sort((a, b) => a.code.localeCompare(b.code));
+  }, [catalog, catalogData.nodes, report.data, sectorReport.data]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [codeSearch, setCodeSearch] = useState(linkedAccount);
   const [nameSearch, setNameSearch] = useState("");
@@ -110,7 +208,9 @@ function ChartOfAccounts() {
       const code = codeSearch.trim();
       const name = nameSearch.trim().toLowerCase();
       const matches = nodes.filter(
-        node => (!code || node.code.startsWith(code)) && (!name || node.name.toLowerCase().includes(name))
+        node =>
+          (!code || node.code.startsWith(code) || ("officialCode" in node && node.officialCode.startsWith(code))) &&
+          (!name || node.name.toLowerCase().includes(name))
       );
       const keep = new Set<string>();
       for (const match of matches) {
@@ -141,26 +241,46 @@ function ChartOfAccounts() {
   };
   const download = async () => {
     try {
-      await exportReport("xlsx", {
+      const document = {
         company,
-        title: "Plan de cuentas",
+        title: reference?.title ?? "Plan de cuentas de la organización",
         period: { from: null, to: null },
         filters: [],
-        columns: exportColumns,
-        rows: nodes,
-        totals: [["Cuentas", String(nodes.length)]],
-        fileName: "plan-de-cuentas",
-      });
+        totals: [["Registros", String(nodes.length)]] as [string, string][],
+        fileName: catalog ? `plan-de-cuentas-${catalog}` : "plan-de-cuentas",
+      };
+      if (catalog) {
+        await exportReport("xlsx", { ...document, columns: catalogColumns, rows: nodes as CatalogNode[] });
+      } else {
+        await exportReport("xlsx", { ...document, columns: exportColumns, rows: report.data?.data ?? [] });
+      }
     } catch (error) {
       setNotice({ kind: "error", text: (error as Error).message });
     }
   };
   const node = selected ? (byCode.get(selected) ?? null) : null;
+  const path = node
+    ? [1, 2, 4, 6, 8, 10].flatMap(length => {
+        if (length > node.code.length) return [];
+        const ancestor = byCode.get(node.code.slice(0, length));
+        return ancestor ? [ancestor] : [];
+      })
+    : [];
 
   return (
-    <section className="panel accounting-panel">
+    <>
       <div className="accounting-head">
-        <h2>Cuenta contable</h2>
+        <div className="accounting-catalog-heading">
+          <h3>{reference?.title ?? "Cuentas de la organización"}</h3>
+          {reference && (
+            <p>
+              {reference.description}{" "}
+              <a href={reference.source} target="_blank" rel="noreferrer">
+                Ver fuente oficial
+              </a>
+            </p>
+          )}
+        </div>
         <span className="collections-spacer" />
         <button
           type="button"
@@ -177,8 +297,12 @@ function ChartOfAccounts() {
           {notice.text}
         </p>
       )}
-      <ReportStatus loading={report.loading && !report.data} error={report.error} />
-      {report.data && (
+      <ReportStatus
+        loading={catalog ? !catalogData.nodes && !catalogData.error : report.loading && !report.data}
+        error={catalog ? catalogData.error : report.error}
+      />
+      {catalog && <ReportStatus loading={sectorReport.loading && !sectorReport.data} error={sectorReport.error} />}
+      {(catalog ? catalogData.nodes : report.data) && (
         <div className="accounting-layout">
           <div className="accounting-tree">
             <button
@@ -229,7 +353,7 @@ function ChartOfAccounts() {
                 {visible.map(item => (
                   <tr
                     key={item.code}
-                    className={`${item.code === selected ? "is-selected" : ""} ${item.active ? "" : "is-cancelled"}`}
+                    className={`${item.code === selected ? "is-selected" : ""} ${"active" in item && !item.active ? "is-cancelled" : ""}`}
                     onClick={() => setSelected(item.code)}
                   >
                     <td style={{ paddingLeft: 10 + depth(item.code) * 14 }}>
@@ -249,13 +373,15 @@ function ChartOfAccounts() {
                       ) : (
                         <span className="accounting-caret-space" />
                       )}
-                      {item.code}
+                      {"officialCode" in item ? item.officialCode : item.code}
                     </td>
                     <td>
                       <button type="button" className="accounting-name" onClick={() => setSelected(item.code)}>
                         {item.name}
                       </button>
-                      {item.source === "ORG" && !item.system && <small className="accounting-tag">propia</small>}
+                      {"source" in item && item.source === "ORG" && !item.system && (
+                        <small className="accounting-tag">propia</small>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -264,10 +390,45 @@ function ChartOfAccounts() {
             {!visible.length && <p className="report-message">No hay cuentas con esa búsqueda.</p>}
           </div>
           <div className="accounting-detail">
-            {node ? (
+            {node && "officialCode" in node ? (
+              <>
+                <p className="eyebrow">{levelLabels[node.level]}</p>
+                <h3>
+                  {node.officialCode} · {node.name}
+                </h3>
+                <dl className="accounting-catalog-path">
+                  {path.map(
+                    ancestor =>
+                      "officialCode" in ancestor && (
+                        <div key={ancestor.code}>
+                          <dt>{levelLabels[ancestor.level]}</dt>
+                          <dd>
+                            {ancestor.officialCode} · {ancestor.name}
+                          </dd>
+                        </div>
+                      )
+                  )}
+                </dl>
+                {catalog && canEdit && sectorReport.data && (node.code.length === 6 || node.code.length === 8) && (
+                  <SectorAccountForm
+                    key={node.code}
+                    node={node}
+                    catalog={catalog}
+                    onCreated={code => {
+                      sectorReport.reload();
+                      setSelected(code);
+                      setExpanded(current => new Set([...current, node.code]));
+                      setNotice({ kind: "ok", text: `Cuenta ${code} creada.` });
+                    }}
+                  />
+                )}
+                <AccountGuidance node={node} path={path} catalog={catalog} />
+              </>
+            ) : node ? (
               <AccountDetail
                 key={node.code}
                 node={node}
+                path={path}
                 canEdit={canEdit}
                 onChanged={(text, code) => {
                   setNotice({ kind: "ok", text });
@@ -291,24 +452,135 @@ function ChartOfAccounts() {
               />
             ) : (
               <p className="accounting-empty">
-                Para crear o editar, selecciona una cuenta contable desplegando los grupos de cuentas ubicados en la
-                parte izquierda.
+                {catalog
+                  ? "Selecciona una cuenta para ver su clasificación."
+                  : "Selecciona una cuenta para consultar sus movimientos o editarla."}
               </p>
             )}
           </div>
         </div>
       )}
+    </>
+  );
+}
+
+function SectorAccountForm({
+  node,
+  catalog,
+  onCreated,
+}: {
+  node: CatalogNode;
+  catalog: AccountCatalog;
+  onCreated: (code: string) => void;
+}) {
+  const [suffix, setSuffix] = useState("");
+  const [name, setName] = useState("");
+  const [state, setState] = useState<{ busy: boolean; error?: string }>({ busy: false });
+  const label = node.code.length === 6 ? "auxiliar" : "subcuenta del auxiliar";
+  return (
+    <form
+      className="accounting-form"
+      onSubmit={async event => {
+        event.preventDefault();
+        setState({ busy: true });
+        try {
+          const result = await apiPost<{ data: { code: string } }>("/v1/accounting/sector-accounts", {
+            sector: catalog,
+            parentCode: node.code,
+            suffix,
+            name: name.trim(),
+          });
+          onCreated(result.data.code);
+        } catch (error) {
+          setState({ busy: false, error: (error as Error).message });
+        }
+      }}
+    >
+      <h4>Crear {label}</h4>
+      <div className="accounting-new">
+        <label className="field">
+          Código
+          <span className="accounting-code">
+            <b>{node.code}</b>
+            <input
+              aria-label="Dos dígitos del código nuevo"
+              value={suffix}
+              onChange={event => setSuffix(event.target.value.replace(/\D/g, "").slice(0, 2))}
+              inputMode="numeric"
+              pattern="(?!00)[0-9]{2}"
+              required
+            />
+          </span>
+        </label>
+        <label className="field">
+          Nombre
+          <input value={name} onChange={event => setName(event.target.value)} minLength={3} maxLength={120} required />
+        </label>
+      </div>
+      {state.error && (
+        <p role="alert" className="collections-notice is-error">
+          {state.error}
+        </p>
+      )}
+      <button type="submit" className="primary" disabled={state.busy}>
+        Crear {label}
+      </button>
+    </form>
+  );
+}
+
+function AccountGuidance({
+  node,
+  path,
+  catalog,
+}: {
+  node: ChartNode | CatalogNode;
+  path: (ChartNode | CatalogNode)[];
+  catalog: AccountCatalog | null;
+}) {
+  const guide = accountGuidance(node, path, catalog);
+  return (
+    <section className="accounting-guidance">
+      <h3>Concepto y dinámica contable</h3>
+      <dl>
+        <div>
+          <dt>Qué representa</dt>
+          <dd>{guide.concept}</dd>
+        </div>
+        <div>
+          <dt>Para qué sirve</dt>
+          <dd>{guide.purpose}</dd>
+        </div>
+        <div>
+          <dt>Cuándo se debita</dt>
+          <dd>{guide.debit}</dd>
+        </div>
+        <div>
+          <dt>Cuándo se acredita</dt>
+          <dd>{guide.credit}</dd>
+        </div>
+      </dl>
+      <p className="report-hint">
+        {catalog === "comercial"
+          ? "Guía de Betel basada en la estructura histórica del PUC de comerciantes."
+          : catalog
+            ? "Guía de Betel para interpretar el rubro de supervisión. El registro se realiza según el plan de la entidad."
+            : "Guía de Betel para interpretar el código y su naturaleza contable."}
+        {node.hasChildren && " Este nivel agrupa los códigos que dependen de él."}
+      </p>
     </section>
   );
 }
 
 function AccountDetail({
   node,
+  path,
   canEdit,
   onChanged,
   onDeleted,
 }: {
   node: ChartNode;
+  path: (ChartNode | CatalogNode)[];
   canEdit: boolean;
   onChanged: (text: string, code?: string) => void;
   onDeleted: (text: string) => void;
@@ -368,6 +640,7 @@ function AccountDetail({
         {node.system &&
           " La usan los comprobantes automáticos (facturas, recibos, compras, nómina…): no se puede inactivar ni eliminar."}
       </p>
+      <AccountGuidance node={node} path={path} catalog={null} />
 
       {node.source === "ORG" && node.id && canEdit && (
         <form
@@ -489,8 +762,4 @@ function AccountDetail({
       )}
     </div>
   );
-}
-
-function MoreProcesses() {
-  return <ProcessGroups />;
 }

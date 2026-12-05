@@ -43,7 +43,7 @@ const q4 = (value: number) => round(value, 4);
 const m2 = (value: number) => round(value, 2);
 const isIn = (kind: KardexMovement["kind"]) => kind === "INITIAL" || kind === "PURCHASE" || kind === "ADJUST_IN";
 
-export function computeKardex(movements: KardexMovement[], method: KardexMethod): KardexEntry[] {
+export function computeKardex(movements: KardexMovement[], method: KardexMethod, costShortages = true): KardexEntry[] {
   const ordered = [...movements].sort(
     (a, b) => a.date.localeCompare(b.date) || a.order - b.order || a.document.localeCompare(b.document)
   );
@@ -91,15 +91,15 @@ export function computeKardex(movements: KardexMovement[], method: KardexMethod)
       if (method === "FIFO") consume(layers, move.quantity);
     } else if (method === "FIFO") {
       const consumed = consume(layers, move.quantity);
-      totalCost = m2(consumed.cost + consumed.missing * (layers.at(-1)?.cost ?? lastCost));
+      totalCost = m2(consumed.cost + (costShortages ? consumed.missing * (layers.at(-1)?.cost ?? lastCost) : 0));
     } else {
       const average = qty > 0 ? value / qty : lastCost;
-      totalCost = m2(move.quantity * average);
+      totalCost = m2((costShortages ? move.quantity : Math.min(move.quantity, available)) * average);
     }
     qty = q4(qty - move.quantity);
     value =
       method === "FIFO" ? m2(layers.reduce((sum, layer) => sum + layer.qty * layer.cost, 0)) : m2(value - totalCost);
-    if (qty <= 0 && method !== "FIFO") value = qty === 0 ? 0 : m2(qty * lastCost);
+    if (qty <= 0 && method !== "FIFO") value = qty === 0 || !costShortages ? 0 : m2(qty * lastCost);
     const unitCost = move.quantity ? q4(totalCost / move.quantity) : 0;
     if (unitCost) lastCost = method === "FIFO" ? lastCost : unitCost;
     return {

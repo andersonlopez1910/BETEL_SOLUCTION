@@ -4,6 +4,7 @@
  */
 import type { Metadata } from "next";
 import { ToastProvider } from "../components/toast-provider";
+import { UppercaseFields } from "../components/uppercase-fields";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -16,7 +17,10 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
     // suppressHydrationWarning: extensiones del navegador (p. ej. LanguageTool, Grammarly) inyectan
     // atributos en <html>/<body> antes de que React hidrate. Solo afecta a estos elementos, no a sus hijos.
     <html lang="es" suppressHydrationWarning>
-      <body suppressHydrationWarning><ToastProvider>{children}</ToastProvider></body>
+      <body suppressHydrationWarning>
+        <UppercaseFields />
+        <ToastProvider>{children}</ToastProvider>
+      </body>
     </html>
   );
 }

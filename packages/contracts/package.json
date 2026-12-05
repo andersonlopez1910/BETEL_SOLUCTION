@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./tax-engine": "./src/tax-engine.ts"
+    "./tax-engine": "./src/tax-engine.ts",
+    "./inventory-policy": "./src/inventory-policy.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"

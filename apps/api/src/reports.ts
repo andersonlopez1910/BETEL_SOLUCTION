@@ -153,6 +153,7 @@ const invoiceRowSelect = {
   id: true,
   prefix: true,
   number: true,
+  voucherSnapshot: true,
   issueDate: true,
   dueDate: true,
   status: true,

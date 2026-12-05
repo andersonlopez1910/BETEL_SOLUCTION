@@ -41,7 +41,7 @@ import {
 } from "@betel/contracts";
 import { actorCan, allowPermission, requireActor, type MembershipRole } from "./auth.js";
 import { createInventoryDocument } from "./inventory.js";
-import { ensureDefaultAccounts } from "./accounting.js";
+import { inventoryTrackedProduct, lockInventoryPolicy, readInventoryPolicy } from "./inventory-policy.js";
 import { analyzeImport, IMPORT_COLUMNS } from "./product-import.js";
 import { BILLED_STATUSES, EXPORT_LIMIT, REPORT_EXPORT_ROLES, REPORT_VIEW_ROLES, resolvePeriod, todayIn } from "./reports.js";
 
@@ -161,18 +161,18 @@ export async function stockByProduct(tx: Tx, productIds?: string[]) {
   const [purchases, sales, adjustments] = await Promise.all([
     tx.purchaseLine.groupBy({
       by: ["productId"],
-      where: { productId: product, purchaseDocument: { status: "ACTIVE", type: "PURCHASE" } },
+      where: { productId: product, product: inventoryTrackedProduct, purchaseDocument: { status: "ACTIVE", type: "PURCHASE" } },
       _sum: { quantity: true },
     }),
     tx.invoiceLine.groupBy({
       by: ["productId"],
-      where: { productId: product, invoice: { status: { in: [...BILLED_STATUSES] } } },
+      where: { productId: product, product: inventoryTrackedProduct, invoice: { status: { in: [...BILLED_STATUSES] } } },
       _sum: { quantity: true },
     }),
     // Saldo inicial y ajustes de inventario vigentes (inventory.ts): entradas y salidas.
     tx.inventoryLine.groupBy({
       by: ["productId", "direction"],
-      where: { productId: productIds ? { in: productIds } : undefined, document: { status: "ACTIVE" } },
+      where: { productId: productIds ? { in: productIds } : undefined, product: inventoryTrackedProduct, document: { status: "ACTIVE" } },
       _sum: { quantity: true },
     }),
   ]);
@@ -247,7 +247,7 @@ async function loadProducts(tx: Tx, query: ProductQuery, rows: { skip: number; t
         inventoryControlled: product.inventoryConfig?.controlled ?? false,
         configurationStatus:
           !product.unit || !product.taxTreatment || product.unitPrice.isNegative() ||
-          (product.inventoryConfig?.controlled && (!product.accountingConfig?.inventoryAccountId || !product.accountingConfig?.costOfSalesAccountId))
+          (!product.inheritInventoryPolicy && product.inventoryConfig?.controlled && (!product.accountingConfig?.inventoryAccountId || !product.accountingConfig?.costOfSalesAccountId))
             ? "INCOMPLETE"
             : "READY",
         // Precio final calculado por el motor tributario (incluye IVA e INC).
@@ -355,6 +355,26 @@ function masterData(input: ProductPayload) {
     taxConfig,
     inventoryConfig,
     accountingConfig,
+  };
+}
+
+async function inheritedConfiguration(tx: Tx, organizationId: string, input: ProductPayload) {
+  if (!input.inheritInventoryPolicy) return input;
+  const controlled = input.kind === "PRODUCT" && input.inventoryConfig?.controlled;
+  const policy = controlled ? await readInventoryPolicy(tx, organizationId) : undefined;
+  if (controlled && !policy)
+    throw httpError(422, "Configura la política general de inventarios antes de crear un producto inventariable.");
+  const { inventoryAccountId: _inventoryAccount, costOfSalesAccountId: _costAccount, ...accounting } =
+    input.accountingConfig ?? {};
+  return {
+    ...input,
+    inventoryConfig: input.inventoryConfig && controlled ? {
+      ...input.inventoryConfig,
+      valuationMethod: undefined,
+      allowNegativeStock: false,
+      serialControl: input.inventoryConfig.serialControl || policy?.metodo === "IDENTIFICACION_ESPECIFICA",
+    } : undefined,
+    accountingConfig: Object.values(accounting).some(Boolean) ? accounting : undefined,
   };
 }
 
@@ -520,6 +540,8 @@ export function registerProductRoutes(app: FastifyInstance, options: { auditIp: 
    */
   const createProduct = async (tx: Tx, request: FastifyRequest, data: ProductPayload, action = "CREATE") => {
     const actor = request.actor!;
+    if (data.inheritInventoryPolicy) await lockInventoryPolicy(tx, actor.organizationId);
+    data = await inheritedConfiguration(tx, actor.organizationId, data);
     const sku = await resolveCode(tx, data.sku);
     const { product: master } = masterData(data);
     const created = await tx.product.create({ data: { ...master, sku, organizationId: actor.organizationId } });
@@ -531,6 +553,8 @@ export function registerProductRoutes(app: FastifyInstance, options: { auditIp: 
         throw httpError(422, "La cantidad inicial solo aplica a productos inventariables.");
       if (!actorCan(request, "inventory.manage"))
         throw httpError(403, "Tu rol no puede registrar saldos iniciales de inventario.");
+      if (data.inheritInventoryPolicy && Number(master.accountingCost ?? 0) <= 0)
+        throw httpError(422, "Indica un costo unitario positivo para el saldo inicial.");
       await createInventoryDocument(tx, actor, {
         type: "INITIAL",
         date: todayIn("America/Bogota"),
@@ -544,7 +568,10 @@ export function registerProductRoutes(app: FastifyInstance, options: { auditIp: 
 
   /** POST /v1/products — Body: productSchema. */
   app.post("/v1/products", canEdit, async (request, reply) => {
-    const parsed = productSchema.safeParse(request.body);
+    const payload = typeof request.body === "object" && request.body !== null
+      ? { ...request.body, inheritInventoryPolicy: true }
+      : request.body;
+    const parsed = productSchema.safeParse(payload);
     if (!parsed.success)
       return reply.code(422).send({ error: "Producto o servicio inválido", details: parsed.error.flatten() });
     const actor = request.actor!;
@@ -565,10 +592,26 @@ export function registerProductRoutes(app: FastifyInstance, options: { auditIp: 
     if (!validId(request.params.id)) return reply.code(404).send({ error: "Producto no encontrado." });
     try {
       const product = await withOrganizationScope(request.actor!.organizationId, async tx => {
-        const current = await tx.product.findFirst({ where: { id: request.params.id } });
+        await lockInventoryPolicy(tx, request.actor!.organizationId);
+        const current = await tx.product.findFirst({ where: { id: request.params.id }, include: { inventoryConfig: true } });
         if (!current) throw httpError(404, "Producto no encontrado.");
-        const sku = await resolveCode(tx, parsed.data.sku ?? current.sku ?? undefined, current.id);
-        const { product: master } = masterData(parsed.data);
+        if (parsed.data.inheritInventoryPolicy !== undefined && parsed.data.inheritInventoryPolicy !== current.inheritInventoryPolicy)
+          throw httpError(409, "El origen de la política no se cambia desde la edición normal del producto.");
+        const input = await inheritedConfiguration(tx, request.actor!.organizationId, {
+          ...parsed.data,
+          inheritInventoryPolicy: current.inheritInventoryPolicy,
+        });
+        const sku = await resolveCode(tx, input.sku ?? current.sku ?? undefined, current.id);
+        const { product: master } = masterData(input);
+        if (current.inheritInventoryPolicy && Boolean(input.inventoryConfig?.controlled) !== Boolean(current.inventoryConfig?.controlled)) {
+          const related = await Promise.all([
+            tx.purchaseLine.count({ where: { productId: current.id } }),
+            tx.invoiceLine.count({ where: { productId: current.id } }),
+            tx.inventoryLine.count({ where: { productId: current.id } }),
+          ]);
+          if (related.some(Boolean)) throw httpError(409, "El producto ya tiene documentos y requiere un cambio controlado de tratamiento.");
+          if (!input.inventoryConfig) await tx.productInventoryConfig.deleteMany({ where: { productId: current.id } });
+        }
         // Un producto con movimientos no puede pasar a servicio: perdería su stock.
         if (current.kind === "PRODUCT" && parsed.data.kind === "SERVICE") {
           const moves = (await stockByProduct(tx, [current.id])).get(current.id);
@@ -579,7 +622,7 @@ export function registerProductRoutes(app: FastifyInstance, options: { auditIp: 
         await saveConfiguration(
           tx,
           current.id,
-          parsed.data,
+          input,
           request.actor!.sub,
           !current.unitPrice.equals(master.unitPrice) || current.priceIncludesTaxes !== master.priceIncludesTaxes
         );
@@ -687,11 +730,18 @@ export function registerProductRoutes(app: FastifyInstance, options: { auditIp: 
    * válidos; las filas con error o con un código que ya existe se informan y no se crean.
    */
   /** Contexto de la importación: códigos y códigos de barras ya registrados en la empresa. */
-  const importContext = async (tx: Tx) => {
+  const importContext = async (tx: Tx, request: FastifyRequest) => {
     const existing = await tx.product.findMany({ select: { sku: true, gtin: true } });
+    const policy = await readInventoryPolicy(tx, request.actor!.organizationId);
     return {
       existingCodes: new Set(existing.map(item => item.sku?.toLowerCase()).filter((value): value is string => !!value)),
       existingBarcodes: new Set(existing.map(item => item.gtin).filter((value): value is string => !!value)),
+      inventoryPolicy: {
+        configured: Boolean(policy),
+        openingAllowed: Boolean(policy && policy.metodo !== "IDENTIFICACION_ESPECIFICA"
+          && policy.fechaEfectiva <= todayIn("America/Bogota").toISOString().slice(0, 10)
+          && actorCan(request, "inventory.manage")),
+      },
     };
   };
 
@@ -700,7 +750,7 @@ export function registerProductRoutes(app: FastifyInstance, options: { auditIp: 
     const parsed = importProductsSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? "Archivo inválido." });
     const rows = await withOrganizationScope(request.actor!.organizationId, async tx =>
-      analyzeImport(parsed.data.rows, await importContext(tx))
+      analyzeImport(parsed.data.rows, await importContext(tx, request))
     );
     return {
       data: rows.map(({ payload: _payload, ...row }) => row),
@@ -722,23 +772,15 @@ export function registerProductRoutes(app: FastifyInstance, options: { auditIp: 
     const parsed = importProductsSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? "Archivo inválido." });
     const result = await withOrganizationScope(request.actor!.organizationId, async tx => {
-      const analyzed = analyzeImport(parsed.data.rows, await importContext(tx));
-      const controlled = (row: (typeof analyzed)[number]) =>
-        !!(row.payload?.inventoryConfig as { controlled?: boolean } | undefined)?.controlled;
-      const accounts = analyzed.some(controlled) ? await ensureDefaultAccounts(tx, request.actor!.organizationId) : null;
+      await lockInventoryPolicy(tx, request.actor!.organizationId);
+      const analyzed = analyzeImport(parsed.data.rows, await importContext(tx, request));
       const errors = analyzed
         .filter(row => row.status === "ERROR")
         .map(row => ({ row: row.row, message: row.messages.join(" ") }));
       let created = 0;
       for (const row of analyzed) {
         if (!row.payload) continue;
-        const product = productSchema.safeParse({
-          ...row.payload,
-          ...(controlled(row) &&
-            accounts && {
-              accountingConfig: { inventoryAccountId: accounts["143505"].id, costOfSalesAccountId: accounts["613505"].id },
-            }),
-        });
+        const product = productSchema.safeParse({ ...row.payload, inheritInventoryPolicy: true });
         if (!product.success) {
           errors.push({ row: row.row, message: product.error.issues[0]?.message ?? "Fila inválida." });
           continue;

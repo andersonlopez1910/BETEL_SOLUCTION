@@ -77,6 +77,14 @@ test("venta sin existencias: el faltante sale al último costo conocido", () => 
   assert.deepEqual([rows[1]!.totalCost, rows[1]!.shortage, rows[1]!.balanceQty], [5000, 2, -2]);
 });
 
+test("la política de inventario no asigna costos ficticios al faltante", () => {
+  const movements = [move("2026-11-01", "PURCHASE", 3, 1000), move("2026-11-02", "SALE", 5)];
+  for (const method of ["WEIGHTED_AVERAGE", "FIFO"] as const) {
+    const last = computeKardex(movements, method, false).at(-1)!;
+    assert.deepEqual([last.totalCost, last.shortage, last.balanceQty, last.balanceValue], [3000, 2, -2, 0]);
+  }
+});
+
 test("el orden es por fecha (un documento con fecha anterior recalcula lo posterior)", () => {
   const rows = computeKardex(
     [move("2026-11-10", "SALE", 4), move("2026-11-01", "PURCHASE", 10, 1000), move("2026-11-05", "PURCHASE", 10, 2000)],

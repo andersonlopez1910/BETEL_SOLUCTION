@@ -25,6 +25,9 @@
  *     saldo final con signo débito (+) / crédito (−). El total de débitos debe ser igual al de créditos.
  */
 import type { FastifyInstance } from "fastify";
+import { readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
 import { Prisma, withOrganizationScope } from "@betel/db";
 import {
   bulkVoidEntriesSchema,
@@ -279,6 +282,217 @@ export function registerLedgerRoutes(app: FastifyInstance, options: { auditIp: (
   app.get("/v1/accounting/chart", canView, async request => ({
     data: await withOrganizationScope(request.actor!.organizationId, loadChart),
   }));
+
+  const fiscalConfiguration = z
+    .object({
+      providerName: z.string().trim().min(1).max(120),
+      environment: z.enum(["TEST", "PRODUCTION"]),
+      resolutionNumber: z.string().trim().min(1).max(40),
+      prefix: z
+        .string()
+        .trim()
+        .toUpperCase()
+        .regex(/^[A-Z0-9]{0,10}$/),
+      rangeFrom: z.string().regex(/^[1-9]\d*$/),
+      rangeTo: z.string().regex(/^[1-9]\d*$/),
+      validFrom: z.iso.date(),
+      validTo: z.iso.date(),
+      providerReference: z.string().trim().max(120).default(""),
+    })
+    .refine(
+      value =>
+        !/^[1-9]\d*$/.test(value.rangeFrom) ||
+        !/^[1-9]\d*$/.test(value.rangeTo) ||
+        BigInt(value.rangeFrom) <= BigInt(value.rangeTo),
+      {
+        message: "El número final debe ser mayor o igual al inicial.",
+        path: ["rangeTo"],
+      }
+    )
+    .refine(value => value.validFrom <= value.validTo, {
+      message: "La fecha final debe ser posterior o igual a la inicial.",
+      path: ["validTo"],
+    });
+  const voucherInput = z.object({
+    code: z
+      .string()
+      .trim()
+      .toUpperCase()
+      .regex(/^[A-Z0-9]{1,12}$/),
+    name: z.string().trim().min(3).max(120),
+    category: z.enum(["Contabilidad", "Ventas", "Compras", "Tesorería", "Nómina", "Inventarios"]),
+    active: z.boolean(),
+    fiscalConfiguration: fiscalConfiguration.nullable().optional(),
+    integrations: z
+      .array(
+        z.enum(["SALES_INVOICE", "ELECTRONIC_INVOICE", "POS", "SALES_CREDIT_NOTE", "SALES_DEBIT_NOTE", "CONTINGENCY"])
+      )
+      .default([]),
+  });
+  const voucherRecord = voucherInput.extend({
+    id: z.string().uuid(),
+    updatedAt: z.string(),
+    createdBy: z.string(),
+    updatedBy: z.string(),
+  });
+  const voucherRecords = z.array(voucherRecord);
+  app.get("/v1/accounting/voucher-types", canView, async request => {
+    const rows = await withOrganizationScope(
+      request.actor!.organizationId,
+      tx =>
+        tx.$queryRaw<
+          { voucherTypes: unknown; voucherSequences: unknown }[]
+        >`SELECT "voucherTypes", "voucherSequences" FROM "Organization" WHERE id = ${request.actor!.organizationId}`
+    );
+    const sequences = z.record(z.string(), z.string()).parse(rows[0]?.voucherSequences ?? {});
+    return {
+      data: voucherRecords
+        .parse(rows[0]?.voucherTypes ?? [])
+        .map(item => ({
+          ...item,
+          currentSequence: sequences[item.id] ?? "0",
+          nextSequence: (BigInt(sequences[item.id] ?? "0") + 1n).toString(),
+        })),
+    };
+  });
+  app.delete<{ Params: { id: string } }>("/v1/accounting/voucher-types/:id", canEdit, async (request, reply) => {
+    if (!validId(request.params.id)) return reply.code(404).send({ error: "Tipo de comprobante no encontrado." });
+    const organizationId = request.actor!.organizationId;
+    await withOrganizationScope(organizationId, async tx => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`voucher-types:${organizationId}`}))`;
+      const rows = await tx.$queryRaw<{ voucherTypes: unknown }[]>`
+        SELECT "voucherTypes" FROM "Organization" WHERE id = ${organizationId}
+      `;
+      const records = voucherRecords.parse(rows[0]?.voucherTypes ?? []);
+      const existing = records.find(item => item.id === request.params.id);
+      if (!existing) throw httpError(404, "Tipo de comprobante no encontrado.");
+      const used = await tx.$queryRaw<
+        { count: bigint }[]
+      >`SELECT count(*) AS count FROM "Invoice" WHERE "organizationId" = ${organizationId} AND "voucherSnapshot"->>'id' = ${existing.id}`;
+      if (used[0]!.count > 0n)
+        throw httpError(409, "Este tipo tiene facturas asociadas. Puedes inactivarlo para conservar su historial.");
+      const remaining = records.filter(item => item.id !== existing.id);
+      await tx.$executeRaw`UPDATE "Organization" SET "voucherTypes" = ${JSON.stringify(remaining)}::jsonb WHERE id = ${organizationId}`;
+      await audit(tx, request, "VoucherType", existing.id, "DELETE", { before: existing });
+    });
+    return { data: { id: request.params.id } };
+  });
+  app.post<{ Params: { id: string } }>("/v1/accounting/voucher-types/:id", canEdit, async (request, reply) => {
+    const parsed = voucherInput.safeParse(request.body);
+    if (!parsed.success) return reply.code(422).send({ error: "Revisa el nombre, código y categoría." });
+    if (parsed.data.category !== "Ventas" && parsed.data.integrations.length)
+      return reply.code(422).send({ error: "Las integraciones de ventas requieren la categoría Ventas." });
+    if (parsed.data.category !== "Ventas" && parsed.data.fiscalConfiguration)
+      return reply.code(422).send({ error: "La resolución de facturación requiere la categoría Ventas." });
+    const organizationId = request.actor!.organizationId;
+    const actor = request.actor!.sub;
+    const record = await withOrganizationScope(organizationId, async tx => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`voucher-types:${organizationId}`}))`;
+      const rows = await tx.$queryRaw<
+        { voucherTypes: unknown; voucherSequences: unknown }[]
+      >`SELECT "voucherTypes", "voucherSequences" FROM "Organization" WHERE id = ${organizationId}`;
+      const records = voucherRecords.parse(rows[0]?.voucherTypes ?? []);
+      const existing = request.params.id === "new" ? undefined : records.find(item => item.id === request.params.id);
+      if (request.params.id !== "new" && !existing) throw httpError(404, "Tipo de comprobante no encontrado.");
+      if (records.some(item => item.id !== existing?.id && item.code === parsed.data.code))
+        throw httpError(409, "Ya existe un comprobante con ese código.");
+      if (
+        existing &&
+        (existing.category !== parsed.data.category ||
+          JSON.stringify([...existing.integrations].sort()) !== JSON.stringify([...parsed.data.integrations].sort()))
+      ) {
+        const used = await tx.$queryRaw<
+          { count: bigint }[]
+        >`SELECT count(*) AS count FROM "Invoice" WHERE "organizationId" = ${organizationId} AND "voucherSnapshot"->>'id' = ${existing.id}`;
+        if (used[0]!.count > 0n)
+          throw httpError(
+            409,
+            "Este tipo tiene facturas asociadas. Conserva la categoría y sus integraciones o crea otro tipo."
+          );
+      }
+      const next = {
+        ...parsed.data,
+        fiscalConfiguration:
+          parsed.data.fiscalConfiguration === undefined
+            ? (existing?.fiscalConfiguration ?? null)
+            : parsed.data.fiscalConfiguration,
+        integrations:
+          parsed.data.category === "Ventas" && (!existing || existing.category !== "Ventas")
+            ? [...new Set([...parsed.data.integrations, "SALES_INVOICE" as const])]
+            : parsed.data.integrations,
+        id: existing?.id ?? randomUUID(),
+        updatedAt: new Date().toISOString(),
+        createdBy: existing?.createdBy ?? actor,
+        updatedBy: actor,
+      };
+      const updated = existing ? records.map(item => (item.id === existing.id ? next : item)) : [...records, next];
+      const sequences = z.record(z.string(), z.string().regex(/^\d+$/)).parse(rows[0]?.voucherSequences ?? {});
+      if (!existing) sequences[next.id] = "0";
+      await tx.$executeRaw`UPDATE "Organization" SET "voucherTypes" = ${JSON.stringify(updated)}::jsonb, "voucherSequences" = ${JSON.stringify(sequences)}::jsonb WHERE id = ${organizationId}`;
+      await audit(tx, request, "VoucherType", next.id, existing ? "UPDATE" : "CREATE", {
+        before: existing ?? null,
+        after: next,
+      });
+      return next;
+    });
+    return reply.code(request.params.id === "new" ? 201 : 200).send({ data: record });
+  });
+
+  const sectorSchema = z.enum(["comercial", "cooperativo", "salud-1", "salud-2", "salud-3"]);
+  const sectorAccountSchema = z.object({
+    sector: sectorSchema,
+    parentCode: z.string().regex(/^(\d{6}|\d{8})$/),
+    suffix: z.string().regex(/^(?!00)\d{2}$/),
+    name: z.string().trim().min(3).max(120),
+  });
+  const storedAccounts = z.array(z.object({ sector: sectorSchema, code: z.string(), name: z.string() }));
+
+  app.get("/v1/accounting/sector-accounts", canView, async request => {
+    const rows = await withOrganizationScope(
+      request.actor!.organizationId,
+      tx =>
+        tx.$queryRaw<
+          { sectorAccounts: unknown }[]
+        >`SELECT "sectorAccounts" FROM "Organization" WHERE id = ${request.actor!.organizationId}`
+    );
+    return { data: storedAccounts.parse(rows[0]?.sectorAccounts ?? []) };
+  });
+
+  app.post("/v1/accounting/sector-accounts", canEdit, async (request, reply) => {
+    const parsed = sectorAccountSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(422).send({ error: "Revisa el código y el nombre de la cuenta." });
+    const { sector, parentCode: parent, suffix, name } = parsed.data;
+    const organizationId = request.actor!.organizationId;
+    const data = await withOrganizationScope(organizationId, async tx => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`sector-accounts:${organizationId}`}))`;
+      const rows = await tx.$queryRaw<{ sectorAccounts: unknown; financialFramework: string | null }[]>`
+        SELECT "sectorAccounts", "financialFramework" FROM "Organization" WHERE id = ${organizationId}
+      `;
+      const accounts = storedAccounts.parse(rows[0]?.sectorAccounts ?? []);
+      if (sector.startsWith("salud-")) {
+        const group = rows[0]?.financialFramework?.slice(-1) ?? "2";
+        if (sector !== `salud-${group}`)
+          throw httpError(409, "El marco contable de la organización ha cambiado. Actualiza la página.");
+      }
+      if (parent.length === 6) {
+        const file = new URL(`../../web/lib/account-catalogs/${sector}.json`, import.meta.url);
+        const catalog = JSON.parse(await readFile(file, "utf8")) as [string, string][];
+        if (!catalog.some(([code]) => code === parent))
+          throw httpError(404, "La subcuenta seleccionada no existe en este catálogo.");
+      } else if (!accounts.some(account => account.sector === sector && account.code === parent)) {
+        throw httpError(404, "El auxiliar seleccionado no existe en este sector.");
+      }
+      const code = parent + suffix;
+      if (accounts.some(account => account.sector === sector && account.code === code))
+        throw httpError(409, "Ya existe una cuenta con ese código en este sector.");
+      const account = { sector, code, name };
+      const next = [...accounts, account];
+      await tx.$executeRaw`UPDATE "Organization" SET "sectorAccounts" = ${JSON.stringify(next)}::jsonb WHERE id = ${organizationId}`;
+      await audit(tx, request, "SectorAccount", code, "CREATE", account);
+      return account;
+    });
+    return reply.code(201).send({ data });
+  });
 
   /** POST /v1/accounting/accounts — Body: createAccountSchema. */
   app.post("/v1/accounting/accounts", canEdit, async (request, reply) => {

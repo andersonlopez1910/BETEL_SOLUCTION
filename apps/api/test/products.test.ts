@@ -88,3 +88,10 @@ test("reglas tributarias e inventario del maestro", () => {
     true
   );
 });
+
+test("un producto inventariable puede heredar el método y las cuentas", () => {
+  const input = { name: "Tubo PVC", unitPrice: 5500, inventoryConfig: { controlled: true } };
+  assert.equal(productSchema.safeParse(input).success, false);
+  assert.equal(productSchema.safeParse({ ...input, inheritInventoryPolicy: true }).success, true);
+  assert.equal(productSchema.safeParse({ ...input, kind: "SERVICE", inheritInventoryPolicy: true }).success, false);
+});
